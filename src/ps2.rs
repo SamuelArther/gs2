@@ -123,7 +123,10 @@ impl Ps2 {
         self.iop.step(&mut self.bus)?;
         let video = self.bus.iop_io.tick(1);
         // the EE hears about vertical blanking too, through its own interrupt controller
-        if video.vblank_start { self.bus.io.intc_stat |= 1 << INTC_VBLANK_START; }
+        if video.vblank_start {
+            self.bus.io.intc_stat |= 1 << INTC_VBLANK_START;
+            self.bus.gif.gs.vsync();
+        }
         if video.vblank_end { self.bus.io.intc_stat |= 1 << INTC_VBLANK_END; }
         self.bus.run_sif();
         if !self.bus.iop_io.cdvd.buffer.is_empty() { self.bus.cdvd_dma(); }

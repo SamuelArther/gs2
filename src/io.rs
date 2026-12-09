@@ -1,5 +1,5 @@
-//! EE hardware registers (0x1000_0000 to 0x1000_FFFF) and the GS's privileged registers
-//! (0x1200_0000). Plus every address nothing is wired to.
+//! EE hardware registers (0x1000_0000 to 0x1000_FFFF), plus every address nothing is wired to.
+//! (The GS's privileged registers at 0x1200_0000 are in `gs/mod.rs`.)
 //!
 //! Only a few registers really *do* something here: the interrupt controller (INTC), the
 //! timers, the RDRAM setup registers (MCH) and

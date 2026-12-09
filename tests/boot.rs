@@ -1,7 +1,7 @@
 //! Boot the real PS2 BIOS (if there is one in ~/.gs2/bios/) and check how far it gets: the EE's
 //! own start-up, the IOP's start-up and the handshake between the two, and then the PS2's menu
 //! program (OSDSYS) starting, loading its files from the BIOS ROM through the IOP, and playing
-//! its boot animation with VU0, VU1, VIF1 and the GIF.
+//! its boot animation with VU0, VU1, VIF1, the GIF and the GS (checking the picture).
 //! Skips (and says so) when there's no BIOS, because GS2 can't come with one.
 
 use gs2::ee::Stop;
@@ -110,7 +110,7 @@ fn osdsys_runs_and_loads_its_files_through_the_iop() {
 }
 
 #[test]
-fn osdsys_plays_its_boot_animation_with_the_vector_units() {
+fn osdsys_plays_its_boot_animation_and_the_gs_draws_it() {
     let Some(mut ps2) = boot() else { return };
     // After loading its files OSDSYS does its 3D maths with VU0 (macro mode, COP2), uploads
     // microprograms to VU1 through VIF1 and draws every frame through the GIF (VIF1 DIRECT and
@@ -127,4 +127,13 @@ fn osdsys_plays_its_boot_animation_with_the_vector_units() {
     assert!(b.gif.packets > 40_000, "the GIF read every frame's packets");
     assert!(b.gif.image_qwords > 10_000, "and the textures going to the GS");
     assert!(b.dmac.moved[1] > 1_000_000 && b.dmac.moved[2] > 20_000, "DMA channels 1 and 2 did the moving");
+    // and the GS drew it: by now the words "Sony Computer Entertainment" are on the screen,
+    // white on the dark blue background, in a band across the middle
+    let (w, h, px) = b.gif.gs.picture().expect("the display is on");
+    assert_eq!((w, h), (640, 448));
+    let white = |p: u32| (0..3).all(|i| (p >> (8 * i)) & 0xFF > 0xA0);
+    let text = (200..245).flat_map(|y| (110..530).map(move |x| (x, y))).filter(|&(x, y)| white(px[y * 640 + x])).count();
+    let elsewhere = px.iter().filter(|&&p| white(p)).count() - text;
+    assert!(text > 1000, "only {text} white pixels where the text goes");
+    assert_eq!(elsewhere, 0, "white pixels away from the text");
 }

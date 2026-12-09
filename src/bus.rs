@@ -11,7 +11,7 @@
 //! | 0x1100_4000 | VU0 data memory (4 KB, repeated to fill 16 KB) |
 //! | 0x1100_8000 | VU1 micro memory (16 KB) |
 //! | 0x1100_C000 | VU1 data memory (16 KB) |
-//! | 0x1200_0000 | GS privileged registers (see `io.rs`) |
+//! | 0x1200_0000 | GS privileged registers (see `gs/mod.rs`) |
 //! | 0x1C00_0000 | The IOP's 2 MB of RAM (the EE can peek at it) |
 //! | 0x1FC0_0000 | BIOS ROM, 4 MB |
 //!
@@ -252,6 +252,8 @@ impl Bus {
         if std::mem::take(&mut self.vu1.interrupt) { self.io.intc_stat |= 1 << 7; }
         if std::mem::take(&mut self.vif0.interrupt) { self.io.intc_stat |= 1 << 4; }
         if std::mem::take(&mut self.vif1.interrupt) { self.io.intc_stat |= 1 << 5; }
+        // the GS: SIGNAL, FINISH, VSYNC... (INTC 0)
+        if std::mem::take(&mut self.gif.gs.irq) { self.io.intc_stat |= 1; }
     }
 
     /// The GIF's registers (0x1000_3000), the VIFs' (0x1000_3800 / 0x1000_3C00), their FIFOs
@@ -259,6 +261,7 @@ impl Bus {
     fn vif_gif_read(&mut self, p: u32) -> Option<u32> {
         Some(match p {
             0x1000_3000..=0x1000_30FF => self.gif.read(p),
+            0x1200_0000..=0x1200_1FFF => self.gif.gs.priv_read32(p - 0x1200_0000),
             0x1000_3800..=0x1000_3BFF => self.vif0.read(p, &self.vu0),
             0x1000_3C00..=0x1000_3FFF => self.vif1.read(p, &self.vu1),
             // the FIFOs can't be read (VIF1's can, for reading back from the GS: nothing there)
@@ -271,6 +274,7 @@ impl Bus {
     fn vif_gif_write(&mut self, p: u32, v: u32) -> bool {
         match p {
             0x1000_3000..=0x1000_30FF => self.gif.write(p, v),
+            0x1200_0000..=0x1200_1FFF => self.gif.gs.priv_write32(p - 0x1200_0000, v),
             0x1000_3800..=0x1000_3BFF => self.vif0.write(p, v),
             0x1000_3C00..=0x1000_3FFF => self.vif1.write(p, v),
             0x1000_4000..=0x1000_4FFF => self.vif0.fifo_write32(p, v),

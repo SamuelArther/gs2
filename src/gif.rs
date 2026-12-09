@@ -21,9 +21,13 @@
 //! first, then PATH2, then PATH3. PATH3 can also be held at a packet boundary: by VIF1's
 //! MSKPATH3 or by GIF_MODE bit 0 (M3R).
 //!
-//! GS2 has no GS yet, so its GIF reads the packets properly (so it knows where each one ends)
-//! and counts them, but nothing is drawn. (Not done yet: IMAGE mode's "intermittent" mode,
-//! where PATH3 lets the others in every 8 quadwords.)
+//! The GIF unpacks each packet into GS register writes (PACKED: one register per quadword,
+//! converted from the packed format; REGLIST: two 64-bit register values per quadword; IMAGE:
+//! the quadwords are pixels for the current image transfer) and hands them to the GS, which
+//! sits behind it. (Not done yet: IMAGE mode's "intermittent" mode, where PATH3 lets the
+//! others in every 8 quadwords.)
+
+use crate::gs::Gs;
 
 #[derive(Default)]
 pub struct Gif {
@@ -47,6 +51,14 @@ pub struct Gif {
     pub mode: u32,
     /// VIF1's MSKPATH3 is holding PATH3
     pub path3_masked: bool,
+    /// the current tag's format and register list, and where in it the next data goes
+    flg: u32,
+    nreg: u32,
+    reg: u32,
+    /// REGLIST values still to come (the last quadword's second half can be padding)
+    reglist_left: u64,
+    /// the GS
+    pub gs: Gs,
 }
 
 impl Gif {
@@ -71,6 +83,25 @@ impl Gif {
         self.qwords += 1;
         if self.left > 0 {
             self.left -= 1;
+            let regs = (self.tag >> 64) as u64;
+            match self.flg {
+                0 => {
+                    let d = (regs >> (4 * self.reg)) as u32 & 0xF;
+                    self.gs.packed(d, q);
+                    self.reg = (self.reg + 1) % self.nreg;
+                }
+                1 => {
+                    for half in [q as u64, (q >> 64) as u64] {
+                        if self.reglist_left == 0 { break; }
+                        self.reglist_left -= 1;
+                        let d = (regs >> (4 * self.reg)) as u32 & 0xF;
+                        // (descriptors 0xE and 0xF write nothing in REGLIST mode)
+                        if d < 0xE { self.gs.write(d, half); }
+                        self.reg = (self.reg + 1) % self.nreg;
+                    }
+                }
+                _ => self.gs.image_data(q, 128),
+            }
             return;
         }
         // a GIFtag
@@ -79,7 +110,14 @@ impl Gif {
         let nloop = (q & 0x7FFF) as u64;
         let eop = q & 0x8000 != 0;
         let nreg = match (q >> 60) & 0xF { 0 => 16, n => n as u64 };
-        self.left = match (q >> 58) & 3 {
+        self.flg = (q >> 58) as u32 & 3;
+        self.nreg = nreg as u32;
+        self.reg = 0;
+        self.reglist_left = nloop * nreg;
+        self.gs.new_tag();
+        // PRE: the tag's PRIM field goes to PRIM first
+        if q >> 46 & 1 != 0 && self.flg != 2 { self.gs.write(0x00, (q >> 47) as u64 & 0x7FF); }
+        self.left = match self.flg {
             0 => { self.gs_writes += nloop * nreg; nloop * nreg }
             1 => { self.gs_writes += nloop * nreg; (nloop * nreg).div_ceil(2) }
             _ => { self.image_qwords += nloop; nloop }
