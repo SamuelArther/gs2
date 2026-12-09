@@ -359,16 +359,7 @@ impl Bus {
     /// used up), the next channel that can goes instead.
     #[inline(never)]
     fn dmac_clock(&mut self) {
-        // (a quick look first: channels waiting for data from a device that has none can't
-        // do anything this clock, and that's the usual state of SIF0, which waits all the time)
-        let mut maybe = self.dmac.running;
-        if maybe & (1 << 5) != 0 && self.sif.fifo0.len() < 4 { maybe &= !(1 << 5); }
-        if maybe & (1 << 3) != 0 && self.ipu.out.is_empty() { maybe &= !(1 << 3); }
-        if maybe & (1 << 7) != 0 && self.dmac.ch[7].chcr & DIR == 0 { maybe &= !(1 << 7); }
-        // and toIPU in the middle of a block while the IPU's FIFO is full (most of a movie)
-        if maybe & (1 << 4) != 0 && !self.ipu.wants_input() && self.dmac.ch[4].qwc != 0 && matches!(self.dmac.ch[4].phase, Phase::Data { .. }) {
-            maybe &= !(1 << 4);
-        }
+        let maybe = self.dmac_maybe();
         if maybe == 0 {
             self.dmac.current = None;
             return;
@@ -393,6 +384,35 @@ impl Bus {
             }
         }
         self.dmac.current = None;
+    }
+
+    /// The running channels that might be able to move something: a quick look that leaves
+    /// out channels waiting for data from a device that has none (the usual state of SIF0,
+    /// which waits all the time), and toIPU in the middle of a block while the IPU's FIFO is
+    /// full (most of a movie).
+    pub(crate) fn dmac_maybe(&self) -> u32 {
+        let mut maybe = self.dmac.running;
+        if maybe & (1 << 5) != 0 && self.sif.fifo0.len() < 4 { maybe &= !(1 << 5); }
+        if maybe & (1 << 3) != 0 && self.ipu.out.is_empty() { maybe &= !(1 << 3); }
+        if maybe & (1 << 7) != 0 && self.dmac.ch[7].chcr & DIR == 0 { maybe &= !(1 << 7); }
+        if maybe & (1 << 4) != 0 && !self.ipu.wants_input() && self.dmac.ch[4].qwc != 0 && matches!(self.dmac.ch[4].phase, Phase::Data { .. }) {
+            maybe &= !(1 << 4);
+        }
+        maybe
+    }
+
+    /// Can the DMAC do nothing at all until something pokes it? (No channel running, the DMAC
+    /// off, or every running channel waiting on an empty device: see `dmac_maybe`.)
+    pub(crate) fn dmac_idle(&self) -> bool {
+        self.dmac.running == 0 || !self.dmac.on() || self.dmac_maybe() == 0
+    }
+
+    /// An EE clock while the DMAC is idle (`dmac_idle`): exactly what `tick_dmac` does then.
+    #[inline]
+    pub(crate) fn tick_dmac_idle(&mut self) {
+        let d = &mut self.dmac;
+        d.half = !d.half;
+        if !d.half && d.running != 0 && d.on() { d.current = None; }
     }
 
     /// Do one clock's worth of work on channel `c`. False if it has to wait.

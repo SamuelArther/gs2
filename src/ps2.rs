@@ -33,6 +33,12 @@ pub struct Ps2 {
     pub boot_note: Option<String>,
     /// buttons to hold on the controller in port 1, and when
     pub presses: Vec<Press>,
+    /// The devices next to the EE (VUs, VIFs, DMAC) were idle after the last cycle they were
+    /// looked at, and nothing has poked them since: they can only let the clock pass. (A speed
+    /// trick that changes nothing; see `step`. Anything that changes the devices from outside
+    /// the emulated machine between steps, other than through `bus.write32` and friends,
+    /// should call `wake`.)
+    devices_quiet: bool,
 }
 
 /// Holding buttons down (see `pad.rs` for the bits) from EE cycle `at` for `len` cycles.
@@ -54,7 +60,7 @@ pub enum Outcome {
 
 impl Ps2 {
     pub fn new(bios: Vec<u8>) -> Ps2 {
-        Ps2 { ee: Ee::new(), iop: Iop::new(), bus: Bus::new(bios), cycles: 0, trace: false, trace_iop: false, fast_boot: false, boot_note: None, presses: vec![] }
+        Ps2 { ee: Ee::new(), iop: Iop::new(), bus: Bus::new(bios), cycles: 0, trace: false, trace_iop: false, fast_boot: false, boot_note: None, presses: vec![], devices_quiet: false }
     }
 
     /// Put a disc image in the drive.
@@ -100,12 +106,23 @@ impl Ps2 {
         self.bus.iop_io.verbose = false;
     }
 
+    /// Look at the devices properly on the next step (after changing them from outside).
+    pub fn wake(&mut self) { self.devices_quiet = false; }
+
     /// Run one EE instruction, and let the same amount of time pass for everything else
     /// (including an IOP instruction every 8th time).
+    ///
+    /// Most cycles the devices next to the EE have nothing to do (no micro program, nothing
+    /// for the VIFs, every DMA channel waiting on a device with no data): then all their cycle
+    /// does is let the DMAC's clock go by. Once they've been seen idle, that's all that's done
+    /// for them, until the EE touches a hardware register or COP2 (`bus.touched`), or the IOP
+    /// side hands the DMAC data or the GS a VSYNC. The result is exactly the same.
+    #[inline]
     pub fn step(&mut self) -> Result<(), Stop> {
         // the first user program (0x0010_0000 and up) the kernel starts is the BIOS's menu
         if self.fast_boot && (0x0010_0000..0x0200_0000).contains(&self.ee.pc) {
             self.fast_boot = false;
+            self.devices_quiet = false;
             self.boot_note = Some(self.boot_disc().unwrap_or_else(|e| format!("fast boot failed: {e}")));
         }
         if self.trace {
@@ -114,14 +131,30 @@ impl Ps2 {
             println!("{:>10}  ee  {pc:08x}: {op:08x}", self.ee.steps);
         }
         self.ee.step(&mut self.bus)?;
-        self.bus.tick_vus();
-        for (unit, vu) in [(0, &mut self.bus.vu0), (1, &mut self.bus.vu1)] {
-            if let Some((pc, op, what)) = vu.error.take() { return Err(Stop::Vu { unit, pc, op, what }); }
+        if self.devices_quiet && !self.bus.touched && self.bus.vus_idle() {
+            self.bus.tick_vus_idle();
+        } else {
+            self.bus.touched = false;
+            self.bus.tick_vus();
+            // (looked at before taking: taking writes, and this runs every cycle)
+            if self.bus.vu0.error.is_some() || self.bus.vu1.error.is_some() {
+                self.devices_quiet = false;
+                for (unit, vu) in [(0, &mut self.bus.vu0), (1, &mut self.bus.vu1)] {
+                    if let Some((pc, op, what)) = vu.error.take() { return Err(Stop::Vu { unit, pc, op, what }); }
+                }
+            }
+            self.devices_quiet = self.bus.devices_idle();
         }
-        self.bus.io.tick(1);
+        self.bus.io.tick1();
         self.cycles += 1;
         if !self.presses.is_empty() && self.cycles.is_multiple_of(1024) { self.hold_buttons(); }
-        if self.cycles.is_multiple_of(EE_PER_IOP) { self.step_iop()?; }
+        if self.cycles.is_multiple_of(EE_PER_IOP) {
+            let quiet = self.devices_quiet;
+            self.devices_quiet = false;
+            self.step_iop()?;
+            // the IOP side can only have handed the DMAC something (SIF) or the GS a VSYNC
+            self.devices_quiet = quiet && !self.bus.gif.gs.irq && self.bus.dmac_idle();
+        }
         Ok(())
     }
 

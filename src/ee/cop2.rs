@@ -38,6 +38,8 @@ impl Ee {
     }
 
     pub(super) fn cop2_op(&mut self, i: u32, bus: &mut Bus) -> Result<(), Stop> {
+        // (VU0 or VU1 may start or change: the devices have to be looked at this cycle)
+        bus.touched = true;
         let rt = ((i >> 16) & 31) as usize;
         let rd = ((i >> 11) & 31) as usize;
         let interlock = i & 1 != 0;

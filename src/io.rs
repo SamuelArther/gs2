@@ -52,6 +52,12 @@ pub struct Io {
     timers: [Timer; 4],
     /// EE cycles that haven't been turned into bus clocks yet (the bus is half the EE's speed)
     ee_cycles: u64,
+    /// EE cycles that have passed but haven't been given to the timers yet, and how many can
+    /// pass before one of them does something (reaches its target or wraps): until then
+    /// nothing but their counts changes, and those are brought up to date when read (see
+    /// `tick1`)
+    owed: u64,
+    horizon: u64,
 
     mch_ricm: u32,
     mch_drd: u32,
@@ -145,6 +151,8 @@ impl Io {
             intc_mask: 0,
             timers: [Timer::default(); 4],
             ee_cycles: 0,
+            owed: 0,
+            horizon: 0,
             mch_ricm: 0,
             mch_drd: 0,
             rdram_next_id: 0,
@@ -237,6 +245,7 @@ impl Io {
     // ---- timers ----------------------------------------------------------------------------
 
     fn timer_read(&mut self, addr: u32) -> u32 {
+        self.catch_up();
         let t = &self.timers[((addr - 0x1000_0000) >> 11) as usize];
         match addr & 0x7FF {
             0x00 => t.count,
@@ -248,6 +257,7 @@ impl Io {
     }
 
     fn timer_write(&mut self, addr: u32, value: u32) {
+        self.catch_up();
         let t = &mut self.timers[((addr - 0x1000_0000) >> 11) as usize];
         match addr & 0x7FF {
             0x00 => t.count = value & 0xFFFF,
@@ -257,10 +267,50 @@ impl Io {
             0x30 => t.hold = value & 0xFFFF,
             _ => {}
         }
+        self.horizon = self.next_event();
+    }
+
+    /// One EE clock cycle. The same as `tick(1)`, only the timers are left alone until they
+    /// would do something (or are read or written): a speed trick that changes nothing.
+    #[inline]
+    pub fn tick1(&mut self) {
+        self.owed += 1;
+        if self.owed >= self.horizon { self.catch_up(); }
+    }
+
+    /// Give the timers the cycles they're owed.
+    fn catch_up(&mut self) {
+        if self.owed == 0 { return; }
+        let n = std::mem::take(&mut self.owed);
+        self.advance(n);
+        self.horizon = self.next_event();
+    }
+
+    /// How many EE cycles from the last catch-up until a timer next reaches its target or
+    /// wraps (or at most 2^20, so the debt stays small).
+    fn next_event(&self) -> u64 {
+        let mut h = 1 << 20;
+        for t in &self.timers {
+            if t.mode & 0x80 == 0 { continue; }
+            let per = [1, 16, 256, BUS_CLOCKS_PER_LINE][(t.mode & 3) as usize] as u64;
+            let (count, comp) = (t.count as u64, t.comp as u64);
+            // counts to go: to the target if it's ahead, else to the wrap (which comes first)
+            let k = if comp > count { (comp - count).min(0x1_0000 - count) } else { 0x1_0000 - count };
+            // the bus clock that makes the k-th count, and the EE cycle that brings it
+            let bus = (per * k).saturating_sub(t.partial as u64).max(1);
+            h = h.min(2 * bus - self.ee_cycles);
+        }
+        h
     }
 
     /// Let time pass: `cycles` EE clock cycles.
     pub fn tick(&mut self, cycles: u64) {
+        let owed = std::mem::take(&mut self.owed);
+        self.advance(owed + cycles);
+        self.horizon = self.next_event();
+    }
+
+    fn advance(&mut self, cycles: u64) {
         self.ee_cycles += cycles;
         let bus = (self.ee_cycles / 2) as u32;
         self.ee_cycles %= 2;
@@ -381,6 +431,46 @@ mod tests {
         assert_ne!(io.read32(0x1000_0010) & 0x400, 0);
         io.write32(0x1000_0010, 0x80 | 0x400);
         assert_eq!(io.read32(0x1000_0010) & 0x400, 0, "writing 1 clears the flag");
+    }
+
+    /// `tick1` (the timers catch up only when they'd do something, or are looked at) must be
+    /// exactly `tick(1)`: the same counts, flags and interrupts on the same cycle, whatever
+    /// the timers are set to, with the program writing them as they go.
+    #[test]
+    fn lazy_timers_match_ticking_every_cycle() {
+        let (mut eager, mut lazy) = (io(), io());
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
+        for both in [&mut eager, &mut lazy] { both.write32(0x1000_F010, 0xF << 9); }
+        for cycle in 0..400_000u32 {
+            // now and then, the program sets a timer up (or reads it: reading changes nothing)
+            if cycle % 5_000 == 0 {
+                let n = next() as u32 & 3;
+                let at = 0x1000_0000 + n * 0x800;
+                let comp = [3, 40, 600, 0xFFFF, 0][next() as usize % 5];
+                let count = [0, 1, 0xFFF0, 590][next() as usize % 4];
+                // on, a random speed, interrupts at the target and/or the wrap, back to 0 or not
+                let mode = 0x80 | (next() as u32 & 3) | (next() as u32 & 0x340);
+                for both in [&mut eager, &mut lazy] {
+                    both.write32(at + 0x20, comp);
+                    both.write32(at, count);
+                    both.write32(at + 0x10, mode | 0xC00);
+                }
+            }
+            eager.tick(1);
+            lazy.tick1();
+            assert_eq!(eager.intc_stat, lazy.intc_stat, "INTC_STAT on cycle {cycle}");
+            if cycle % 777 == 0 {
+                for n in 0..4 {
+                    for r in [0x00, 0x10] {
+                        let at = 0x1000_0000 + n * 0x800 + r;
+                        assert_eq!(eager.read32(at), lazy.read32(at), "{at:#x} on cycle {cycle}");
+                    }
+                }
+                // the program clears the interrupts it saw
+                for both in [&mut eager, &mut lazy] { both.write32(0x1000_F000, 0xF << 9); }
+            }
+        }
     }
 
     #[test]

@@ -73,6 +73,9 @@ pub struct Bus {
     pub iop_io: IopIo,
     /// the registers and FIFOs the two CPUs talk through
     pub sif: Sif,
+    /// the EE touched a hardware register (or VU0/VU1 through COP2) since this was last
+    /// cleared: the devices may have something to do (see `Ps2::step`)
+    pub touched: bool,
 }
 
 impl Bus {
@@ -96,6 +99,7 @@ impl Bus {
             iop_scratch: vec![0; IOP_SCRATCH_SIZE],
             iop_io: IopIo::new(),
             sif: Sif::new(),
+            touched: false,
         }
     }
 
@@ -146,6 +150,7 @@ impl Bus {
             Target::IopRam(a) => mem(&self.iop_ram, a),
             Target::VuMem(m, a) => { let v = self.vu_mem(m); mem(v, a & (v.len() - 1)) }
             Target::Io(p) => {
+                if !Bus::quiet_read(p) { self.touched = true; }
                 // registers are 32 bits wide: wider reads are several 32-bit reads in a row,
                 // narrower ones take their bytes out of the 32-bit register they're in
                 if N >= 4 {
@@ -176,6 +181,7 @@ impl Bus {
             }
             Target::Bios(a) => self.io.note_rom_write(0x1FC0_0000 + a as u32, value as u32),
             Target::Io(p) => {
+                self.touched = true;
                 if N >= 4 {
                     for i in 0..N / 4 {
                         self.ee_reg_write(p + 4 * i as u32, (value >> (32 * i)) as u32);
@@ -250,6 +256,10 @@ impl Bus {
         if !self.vif0.fifo.is_empty() { self.vif0.run(&mut self.vu0, &mut self.gif); }
         if !self.vif1.fifo.is_empty() { self.vif1.run(&mut self.vu1, &mut self.gif); }
         self.tick_dmac();
+        // (one look at all of them first: they're almost never set)
+        if !(self.vu0.interrupt | self.vu1.interrupt | self.vif0.interrupt | self.vif1.interrupt | self.gif.gs.irq | self.ipu.irq) {
+            return;
+        }
         // a D or T bit stopping a program interrupts the EE (INTC 6 = VU0, 7 = VU1), and so
         // does a VIFcode with its interrupt bit (INTC 4 = VIF0, 5 = VIF1)
         if std::mem::take(&mut self.vu0.interrupt) { self.io.intc_stat |= 1 << 6; }
@@ -261,6 +271,34 @@ impl Bus {
         // the IPU finishing a command (INTC 8)
         if std::mem::take(&mut self.ipu.irq) { self.io.intc_stat |= 1 << 8; }
     }
+
+    /// Reading this EE register changes nothing the devices next to the EE care about (so it
+    /// doesn't count as `touched`): the timers, INTC, the DMAC's registers, IPU_CMD / IPU_CTRL /
+    /// IPU_BP / IPU_TOP, the GIF's and VIFs' registers, the SIF's, and the GS's privileged ones.
+    /// Programs sit in loops reading these. (The FIFOs aren't here: reading the IPU's output
+    /// FIFO lets the IPU carry on.) A read that gets a side effect on a device has to come
+    /// out of this list.
+    fn quiet_read(p: u32) -> bool {
+        matches!(p, 0x1000_0000..=0x1000_203F | 0x1000_3000..=0x1000_30FF | 0x1000_3800..=0x1000_3FFF
+            | 0x1000_8000..=0x1000_E0FF | 0x1000_F000..=0x1000_F01F | 0x1000_F200..=0x1000_F2FF | 0x1000_F520
+            | 0x1200_0000..=0x1200_1FFF)
+    }
+
+    /// Is there nothing for `tick_vus` to do but let the clock pass? (No micro program running,
+    /// nothing in the VIFs' FIFOs, no XGKICK waiting, and the DMAC idle.) That stays true
+    /// until the EE touches a register (`touched`) or the IOP side moves something.
+    pub fn devices_idle(&self) -> bool { self.vus_idle() && self.dmac_idle() }
+
+    /// The cheap part of `devices_idle`.
+    #[inline]
+    pub fn vus_idle(&self) -> bool {
+        !self.vu0.running && !self.vu1.running && self.vu1.gif_kicks.is_empty()
+            && self.vif0.fifo.is_empty() && self.vif1.fifo.is_empty()
+    }
+
+    /// `tick_vus` while `devices_idle`: exactly what it does then (the DMAC's clock goes by).
+    #[inline]
+    pub fn tick_vus_idle(&mut self) { self.tick_dmac_idle(); }
 
     /// The GIF's registers (0x1000_3000), the VIFs' (0x1000_3800 / 0x1000_3C00), their FIFOs
     /// (0x1000_4000 / 0x1000_5000 / 0x1000_6000) and the DMAC.
