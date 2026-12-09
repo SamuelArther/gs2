@@ -36,6 +36,9 @@ pub const SCRATCH_PHYS: u32 = 0x7000_0000;
 pub struct Tlb {
     /// one entry per 4 KB virtual page
     pub map: Vec<u32>,
+    /// goes up every time the table is filled in again (so anything remembered from it can
+    /// tell it's out of date)
+    pub generation: u64,
 }
 
 impl Default for Tlb {
@@ -43,10 +46,11 @@ impl Default for Tlb {
 }
 
 impl Tlb {
-    pub fn new() -> Tlb { Tlb { map: vec![0; 1 << 20] } }
+    pub fn new() -> Tlb { Tlb { map: vec![0; 1 << 20], generation: 0 } }
 
     /// Fill the table in again from the 48 entries, for address space `asid`.
     pub fn rebuild(&mut self, entries: &[TlbEntry], asid: u32) {
+        self.generation += 1;
         self.map.fill(0);
         // if two entries overlap (which software shouldn't do) the lower-numbered one wins
         for e in entries.iter().rev() {

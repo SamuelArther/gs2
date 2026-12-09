@@ -111,6 +111,11 @@ pub struct Ee {
     wait: bool,
     /// How many instructions have run.
     pub steps: u64,
+    /// The page instructions were fetched from last (see `fetch`): which virtual page, under
+    /// which TLB and Status.ERL (`fetch_tag`), and where it is (RAM or the BIOS, from its start).
+    fetch_tag: u64,
+    fetch_bios: bool,
+    fetch_page: u32,
 }
 
 impl Default for Ee {
@@ -140,6 +145,9 @@ impl Ee {
             fpu_acc: 0,
             wait: false,
             steps: 0,
+            fetch_tag: u64::MAX,
+            fetch_bios: false,
+            fetch_page: 0,
         }
     }
 
@@ -211,8 +219,7 @@ impl Ee {
             self.exception(Exception::LoadAddress);
             return Ok(());
         }
-        let Some(phys) = self.translate(pc, Use::Fetch, bus) else { return Ok(()) };
-        let op = bus.read_phys::<4>(phys) as u32;
+        let Some(op) = self.fetch(pc, bus) else { return Ok(()) };
         let (next, delay) = (self.next_pc, self.in_delay);
         self.pc = self.next_pc;
         self.next_pc = self.pc.wrapping_add(4);
@@ -240,6 +247,29 @@ impl Ee {
         }
         self.tlb_exception(vaddr, why, e);
         None
+    }
+
+    /// Read the instruction at `pc` (None: it took an exception).
+    ///
+    /// Where a virtual page is only changes with the TLB or Status.ERL, so the last page that
+    /// was in RAM or the BIOS is remembered and read straight from (the same bytes `translate`
+    /// and `read_phys` would give).
+    #[inline]
+    fn fetch(&mut self, pc: u32, bus: &mut Bus) -> Option<u32> {
+        let erl = self.cop0.regs[cop0::STATUS] & cop0::STATUS_ERL != 0;
+        let tag = (pc >> 12) as u64 | (erl as u64) << 20 | bus.tlb.generation << 21;
+        if tag == self.fetch_tag {
+            let at = (self.fetch_page | (pc & 0xFFF)) as usize;
+            let mem = if self.fetch_bios { &bus.bios } else { &bus.ram };
+            return Some(u32::from_le_bytes(mem[at..at + 4].try_into().unwrap()));
+        }
+        let phys = self.translate(pc, Use::Fetch, bus)?;
+        match phys {
+            0x0000_0000..=0x01FF_FFFF => (self.fetch_tag, self.fetch_bios, self.fetch_page) = (tag, false, phys & !0xFFF),
+            0x1FC0_0000..=0x1FFF_FFFF => (self.fetch_tag, self.fetch_bios, self.fetch_page) = (tag, true, (phys - 0x1FC0_0000) & !0xFFF),
+            _ => self.fetch_tag = u64::MAX,
+        }
+        Some(bus.read_phys::<4>(phys) as u32)
     }
 
     fn tlb_exception(&mut self, vaddr: u32, why: Use, e: u32) {
