@@ -4,13 +4,20 @@ use gs2::io::reg_name;
 use gs2::ps2::{Outcome, Ps2};
 use std::collections::BTreeSet;
 
-const USAGE: &str = "usage: gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--screenshot FILE.png] [--press BUTTONS@WHEN]... [--steps N] [--trace] [--trace-iop]
+const USAGE: &str = "usage: gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--screenshot FILE.png] [--wav FILE.wav] [--memcard FILE] [--no-memcard] [--press BUTTONS@WHEN]... [--steps N] [--trace] [--trace-iop]
 
   --bios FILE   the PS2 BIOS to run (default: the 4 MB file in ~/.gs2/bios/)
   --disc ISO    put this disc image in the drive
   --fast-boot   start the disc's program straight away (skip the BIOS menu)
   --screenshot FILE.png
                 save what's on the TV at the end
+  --wav FILE.wav
+                save what came out of the sound chip (48 kHz stereo)
+  --memcard FILE
+                the memory card in slot 1 (a raw 8 MB image; default
+                ~/.gs2/memcards/slot1.ps2): made and formatted if it isn't there,
+                saved back at the end if anything was written to it
+  --no-memcard  leave the memory card slots empty
   --press BUTTONS@WHEN
                 hold buttons on the controller for a tenth of a second, WHEN
                 instructions in (like start@1500M or cross+up@2.5G); names: start select
@@ -24,6 +31,8 @@ fn main() {
     let mut disc = None;
     let mut fast_boot = false;
     let mut screenshot: Option<String> = None;
+    let mut wav: Option<String> = None;
+    let mut memcard = Some(gs2::iop::memcard::default_dir().join("slot1.ps2"));
     let mut presses = vec![];
     let mut steps: u64 = 50_000_000;
     let mut trace = false;
@@ -35,6 +44,9 @@ fn main() {
             "--disc" => disc = args.next(),
             "--fast-boot" => fast_boot = true,
             "--screenshot" => screenshot = args.next(),
+            "--wav" => wav = args.next(),
+            "--memcard" => memcard = args.next().map(Into::into),
+            "--no-memcard" => memcard = None,
             "--press" => presses.push(press(&args.next().unwrap_or_default())),
             "--steps" => {
                 let n = args.next().unwrap_or_default().replace(['_', ','], "");
@@ -61,6 +73,12 @@ fn main() {
     ps2.presses = presses;
     ps2.trace = trace;
     ps2.trace_iop = trace_iop;
+    ps2.bus.iop_io.spu2.capture = wav.is_some();
+    if let Some(f) = &memcard {
+        let card = gs2::iop::memcard::Memcard::open(f).unwrap_or_else(|e| fail(&format!("can't open the memory card {}: {e}", f.display())));
+        ps2.bus.iop_io.sio2.memcards[0] = Some(card);
+        println!("[gs2] memory card in slot 1: {}", f.display());
+    }
     let started = std::time::Instant::now();
     // run everything but the last 2000 instructions, then watch those closely
     // to see where the BIOS is spending its time
@@ -84,6 +102,22 @@ fn main() {
                 Err(e) => println!("[gs2] couldn't save {f}: {e}"),
             },
             None => println!("[gs2] no picture to save: the display is off"),
+        }
+    }
+
+    if let (Some(f), Some(card)) = (&memcard, &mut ps2.bus.iop_io.sio2.memcards[0]) {
+        match card.save(f) {
+            Ok(true) => println!("[gs2] saved the memory card ({} commands) to {}", card.commands, f.display()),
+            Ok(false) => println!("[gs2] the memory card wasn't written to ({} commands)", card.commands),
+            Err(e) => println!("[gs2] couldn't save the memory card to {}: {e}", f.display()),
+        }
+    }
+    if let Some(f) = &wav {
+        let audio = ps2.bus.iop_io.spu2.take_audio();
+        let secs = audio.len() as f64 / 2.0 / gs2::iop::spu2::SAMPLE_RATE as f64;
+        match std::fs::write(f, gs2::iop::spu2::wav(&audio)) {
+            Ok(()) => println!("[gs2] saved {secs:.2} seconds of sound to {f}"),
+            Err(e) => println!("[gs2] couldn't save {f}: {e}"),
         }
     }
 
