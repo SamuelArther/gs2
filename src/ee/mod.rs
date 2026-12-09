@@ -190,12 +190,16 @@ impl Ee {
         // (the wait counts from the line rising, whether or not interrupts are allowed then:
         // a program that turns them on takes one that's been waiting straight away)
         let raised = self.cop0.regs[cop0::CAUSE] & self.cop0.regs[cop0::STATUS] & 0xFF00 != 0;
-        self.irq_wait = if raised { self.irq_wait.saturating_add(1) } else { 0 };
-        if !self.branched && self.cop0.interrupt_pending() && self.irq_wait > IRQ_LATENCY {
-            self.cur_pc = self.pc;
-            self.in_delay = false;
-            self.exception(Exception::Interrupt);
-            return Ok(());
+        if raised {
+            self.irq_wait = self.irq_wait.saturating_add(1);
+            if !self.branched && self.cop0.interrupt_pending() && self.irq_wait > IRQ_LATENCY {
+                self.cur_pc = self.pc;
+                self.in_delay = false;
+                self.exception(Exception::Interrupt);
+                return Ok(());
+            }
+        } else {
+            self.irq_wait = 0;
         }
 
         let pc = self.pc;

@@ -515,8 +515,13 @@ impl IopIo {
             let (num, den) = IopIo::clock_divider(n, self.timers[n].mode);
             let t = &mut self.timers[n];
             t.partial += clocks * num;
-            let ticks = t.partial / den;
-            t.partial %= den;
+            // (no dividing unless a count is due: this runs every IOP clock)
+            if t.partial < den { continue; }
+            let ticks = if den == 1 { std::mem::take(&mut t.partial) } else {
+                let ticks = t.partial / den;
+                t.partial %= den;
+                ticks
+            };
             for _ in 0..ticks { self.timer_count(n); }
         }
 
