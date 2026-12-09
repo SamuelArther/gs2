@@ -97,6 +97,21 @@ fn main() {
         p.fast_boot = true;
     }
     p.bus.iop_io.spu2.capture = true;
+    // GS2_BENCH_PCS=FROM: where the EE spends its time from step FROM on (every 101st step's PC)
+    if let Some(from) = std::env::var("GS2_BENCH_PCS").ok().and_then(|s| s.parse::<u64>().ok()) {
+        p.run(from);
+        let mut pcs = std::collections::HashMap::<u32, u64>::new();
+        for _ in 0..(steps - from) / 101 {
+            p.run(100);
+            *pcs.entry(p.ee.pc).or_default() += 1;
+            p.run(1);
+        }
+        let mut v: Vec<_> = pcs.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        let total: u64 = v.iter().map(|x| x.1).sum();
+        for (pc, n) in v.iter().take(60) { println!("{pc:08x} {:5.2}%", *n as f64 * 100.0 / total as f64); }
+        return;
+    }
     let mut ran = 0.0;
     let mut cpu = 0.0;
     let mut done = 0;
