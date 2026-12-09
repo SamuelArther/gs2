@@ -890,3 +890,108 @@ fn tlbwr_writes_between_wired_and_47() {
     let n = t.ee.cop0.tlb.iter().position(|e| e.entryhi == 0x0005_0000).expect("written somewhere");
     assert!((40..48).contains(&n), "entry {n}");
 }
+
+#[test]
+fn the_shift_amount_register_keeps_a_byte_count_of_4_bits() {
+    // MTSA r1, then MFSA r2, for each value (ps2autotests cpu/ee_simd/funnel)
+    for (v, back) in [(0u64, 0u64), (1, 1), (8, 8), (16, 0), (0xFFFF, 0xF)] {
+        let mut t = T::new(&[r_op(0x29, 1, 0, 0, 0), r_op(0x28, 0, 0, 2, 0)]);
+        t.ee.gpr[1] = v as u128;
+        t.step(2);
+        assert_eq!(t.ee.gpr[2] as u64, back, "mtsa {v:#x}");
+    }
+    // MTSAH r0, 3 is 3 halfwords: 6 bytes
+    let mut t = T::new(&[i_op(0x01, 0, 0x19, 3), r_op(0x28, 0, 0, 2, 0)]);
+    t.step(2);
+    assert_eq!(t.ee.gpr[2], 6);
+}
+
+#[test]
+fn the_performance_counters_count_cycles_in_the_modes_asked() {
+    // ps2autotests cpu/ee_cop0/performance
+    let mtps = |rt: u32, spec: u32| 0x4080_C800 | rt << 16 | spec << 1;
+    let mfps = |rt: u32, spec: u32| 0x4000_C800 | rt << 16 | spec << 1;
+    let mtpc = |rt: u32, spec: u32| 0x4080_C801 | rt << 16 | spec << 1;
+    let mfpc = |rt: u32, spec: u32| 0x4000_C801 | rt << 16 | spec << 1;
+    let mut t = T::new(&[
+        mtps(1, 0), mfps(2, 31),  // PCCR = 0x7FFFFFFF: only some bits stay; any specifier reads it
+        mtps(3, 5), mfps(4, 0),   // writing through specifier 5 does nothing
+        mtpc(0, 30), mtpc(0, 31), // PCR0 = PCR1 = 0 (even specifiers are PCR0, odd PCR1)
+        mtps(5, 0),               // count: counter 0 cycles in every mode, counter 1 nothing
+        0, 0, 0,
+        mfpc(6, 0), mfpc(7, 1),
+    ]);
+    t.ee.gpr[1] = 0x7FFF_FFFF;
+    t.ee.gpr[3] = 0x1234;
+    // CTE, counter 0: EXL|K|S|U and processor cycles; counter 1: modes off, processor cycles
+    t.ee.gpr[5] = 1 << 31 | 0x1E | 1 << 5 | 1 << 15;
+    t.step(12);
+    assert_eq!(t.ee.gpr[2] as u32, 0x000F_FBFE);
+    assert_eq!(t.ee.gpr[4] as u32, 0x000F_FBFE);
+    assert!(t.ee.gpr[6] as u32 >= 4, "counter 0 counted");
+    assert_eq!(t.ee.gpr[7], 0, "counter 1 didn't");
+}
+
+#[test]
+fn pdivbw_divides_each_word_by_a_halfword() {
+    // ps2autotests cpu/ee_simd/muldiv: 53 / 2, 0 / 0, -1 / 0 and 0x80000000 / -1 side by side
+    let mut t = T::new(&[mmi2(0x1D)]);
+    t.ee.gpr[1] = 0x8000_0000_FFFF_FFFF_0000_0000_0000_0035;
+    t.ee.gpr[2] = 0x0002;
+    t.step(1);
+    // words: 53/2 = 26 r 1, 0/2 = 0, -1/2 = 0 r -1, 0x80000000/2 = 0xC0000000
+    assert_eq!(t.ee.lo, 0xC000_0000_0000_0000_0000_0000_0000_001A);
+    assert_eq!(t.ee.hi, 0x0000_0000_FFFF_FFFF_0000_0000_0000_0001);
+    let mut t = T::new(&[mmi2(0x1D)]);
+    t.ee.gpr[1] = 0x8000_0000_FFFF_FFFF_0000_0000_0000_0035;
+    t.ee.gpr[2] = 0; // dividing by 0
+    t.step(1);
+    assert_eq!(t.ee.lo, 0x0000_0001_0000_0001_FFFF_FFFF_FFFF_FFFF);
+    assert_eq!(t.ee.hi, 0x8000_0000_FFFF_FFFF_0000_0000_0000_0035);
+    let mut t = T::new(&[mmi2(0x1D)]);
+    t.ee.gpr[1] = 0x8000_0000;
+    t.ee.gpr[2] = 0xFFFF; // -1
+    t.step(1);
+    assert_eq!(t.ee.lo as u32, 0x8000_0000);
+    assert_eq!(t.ee.hi as u32, 0);
+}
+
+#[test]
+fn halfword_pair_multiplies_leave_the_odd_product_in_hi_and_lo() {
+    // every halfword -1 times -1: each product is 1
+    let ones = u128::MAX;
+    let mut t = T::new(&[mmi2(0x11)]); // PHMADH
+    t.ee.gpr[1] = ones;
+    t.ee.gpr[2] = ones;
+    t.step(1);
+    assert_eq!(t.ee.gpr[3], 0x0000_0002_0000_0002_0000_0002_0000_0002);
+    assert_eq!(t.ee.lo, 0x0000_0001_0000_0002_0000_0001_0000_0002);
+    let mut t = T::new(&[mmi2(0x15)]); // PHMSBH: the odd product inverted
+    t.ee.gpr[1] = ones;
+    t.ee.gpr[2] = ones;
+    t.step(1);
+    assert_eq!(t.ee.gpr[3], 0);
+    assert_eq!(t.ee.hi, 0xFFFF_FFFE_0000_0000_FFFF_FFFE_0000_0000);
+}
+
+#[test]
+fn pext5_and_ppac5_unpack_and_pack_1555_colours() {
+    // alpha set, blue 0x1F, green 0x10, red 0x01
+    let w: u128 = (1 << 15) | (0x1F << 10) | (0x10 << 5) | 0x01;
+    let spread = mmi_result(mmi0(0x1E), 0, w);
+    assert_eq!(spread as u32, 0x80F8_8008);
+    assert_eq!(mmi_result(mmi0(0x1F), 0, spread) as u32, w as u32);
+}
+
+#[test]
+fn pmaddw_adds_word_products_to_hi_lo() {
+    let mut t = T::new(&[mmi2(0x00)]);
+    t.ee.hi = 0x89AB_CDEF;
+    t.ee.lo = 0x9ABC_DEF0;
+    t.ee.gpr[1] = u128::MAX; // -1
+    t.ee.gpr[2] = u128::MAX; // -1
+    t.step(1);
+    assert_eq!(t.ee.gpr[3] as u64, 0x89AB_CDEF_9ABC_DEF1);
+    assert_eq!(t.ee.lo as u64, 0xFFFF_FFFF_9ABC_DEF1);
+    assert_eq!(t.ee.hi as u64, 0xFFFF_FFFF_89AB_CDEF);
+}

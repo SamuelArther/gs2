@@ -98,7 +98,8 @@ pub struct Ee {
     /// half is the normal HI/LO, the high half is "HI1/LO1" for the R5900's second multiplier.
     pub hi: u128,
     pub lo: u128,
-    /// The shift amount register, used by QFSRV (in bits).
+    /// The shift amount register, used by QFSRV: a number of bytes, 0-15 (only 4 bits are
+    /// kept: MTSA of 16 reads back as 0 with MFSA, as on a real PS2).
     pub sa: u32,
     pub cop0: Cop0,
     /// FPU registers, its control/status register, and its accumulator (see `fpu.rs`).
@@ -451,7 +452,7 @@ impl Ee {
             0x26 => self.set(rd, a ^ b),
             0x27 => self.set(rd, !(a | b)),
             0x28 => self.set(rd, self.sa as u64),
-            0x29 => self.sa = a as u32,
+            0x29 => self.sa = a as u32 & 0xF,
             0x2A => self.set(rd, ((a as i64) < (b as i64)) as u64),
             0x2B => self.set(rd, (a < b) as u64),
             0x2C => match (a as i64).checked_add(b as i64) {
@@ -490,8 +491,8 @@ impl Ee {
             0x12 => { self.set(31, self.link_address()); self.branch_likely(a < 0, off) }
             0x13 => { self.set(31, self.link_address()); self.branch_likely(a >= 0, off) }
             // MTSAB / MTSAH: set the shift amount in bytes / halfwords
-            0x18 => self.sa = ((a as u32 ^ i) & 0xF) * 8,
-            0x19 => self.sa = ((a as u32 ^ i) & 0x7) * 16,
+            0x18 => self.sa = (a as u32 ^ i) & 0xF,
+            0x19 => self.sa = ((a as u32 ^ i) & 0x7) * 2,
             f => return self.unknown(i, format!("REGIMM {f:#04x}")),
         }
         Ok(())

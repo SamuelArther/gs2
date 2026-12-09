@@ -103,6 +103,26 @@ impl Ee {
                 self.set128(rd, from_words([l[k], h[k], l[2 + k], h[2 + k]]));
             }
             // PMTHL.LW: the opposite
+            // PMFHL.SLW: each HI:LO word pair as a 64-bit number, saturated to 32 bits
+            0x30 if sa == 2 => {
+                let (h, l) = (words(self.hi), words(self.lo));
+                let sat = |k: usize| {
+                    let v = ((h[k] as u64) << 32 | l[k] as u64) as i64;
+                    v.clamp(i32::MIN as i64, i32::MAX as i64) as u64
+                };
+                self.set128(rd, from_dwords(sat(0), sat(2)));
+            }
+            // PMFHL.LH: the low halfword of each word of LO and HI
+            0x30 if sa == 3 => {
+                let (h, l) = (halves(self.hi), halves(self.lo));
+                self.set128(rd, from_halves([l[0], l[2], h[0], h[2], l[4], l[6], h[4], h[6]]));
+            }
+            // PMFHL.SH: each word of LO and HI saturated to 16 bits
+            0x30 if sa == 4 => {
+                let (h, l) = (words(self.hi), words(self.lo));
+                let s = |w: u32| (w as i32).clamp(i16::MIN as i32, i16::MAX as i32) as u16;
+                self.set128(rd, from_halves([s(l[0]), s(l[1]), s(h[0]), s(h[1]), s(l[2]), s(l[3]), s(h[2]), s(h[3])]));
+            }
             0x31 if sa == 0 => {
                 let w = words(a);
                 let (mut h, mut l) = (words(self.hi), words(self.lo));
@@ -149,6 +169,16 @@ impl Ee {
             0x13 => { let (x, y) = (words(a), words(b)); from_words([y[0], y[2], x[0], x[2]]) }
             0x17 => { let (x, y) = (halves(a), halves(b)); from_halves(std::array::from_fn(|k| if k < 4 { y[2 * k] } else { x[2 * (k - 4)] })) }
             0x1B => { let (x, y) = (bytes(a), bytes(b)); from_bytes(std::array::from_fn(|k| if k < 8 { y[2 * k] } else { x[2 * (k - 8)] })) }
+            // PEXT5: each word's 1-5-5-5 colour spread out to 8 bits a channel (low 3 bits 0)
+            0x1E => map_w(b, 0, |w, _| {
+                let c = |k: u32| ((w >> (5 * k)) & 0x1F) << (8 * k + 3);
+                c(0) | c(1) | c(2) | (w >> 15 & 1) << 31
+            }),
+            // PPAC5: and back: the top 5 bits of each 8-bit channel, and the top bit as alpha
+            0x1F => map_w(b, 0, |w, _| {
+                let c = |k: u32| ((w >> (8 * k + 3)) & 0x1F) << (5 * k);
+                c(0) | c(1) | c(2) | (w >> 31) << 15
+            }),
             f => return self.unknown(i, format!("MMI0 {f:#04x}")),
         };
         self.set128(rd, v);
@@ -180,9 +210,9 @@ impl Ee {
             0x12 => { let (x, y) = (words(a), words(b)); from_words([y[2], x[2], y[3], x[3]]) }
             0x16 => { let (x, y) = (halves(a), halves(b)); from_halves(std::array::from_fn(|k| if k % 2 == 0 { y[4 + k / 2] } else { x[4 + k / 2] })) }
             0x1A => { let (x, y) = (bytes(a), bytes(b)); from_bytes(std::array::from_fn(|k| if k % 2 == 0 { y[8 + k / 2] } else { x[8 + k / 2] })) }
-            // QFSRV: put rs on top of rt (256 bits) and take 128 bits starting SA bits up
+            // QFSRV: put rs on top of rt (256 bits) and take 128 bits starting SA bytes up
             0x1B => {
-                let s = self.sa & 127;
+                let s = (self.sa & 15) * 8;
                 if s == 0 { b } else { (b >> s) | (a << (128 - s)) }
             }
             f => return self.unknown(i, format!("MMI1 {f:#04x}")),
@@ -193,6 +223,23 @@ impl Ee {
 
     fn mmi2(&mut self, i: u32, rd: usize, a: u128, b: u128) -> Result<(), Stop> {
         let v = match (i >> 6) & 31 {
+            0x00 => self.madd_words(a, b, false, false), // PMADDW
+            0x04 => self.madd_words(a, b, false, true),  // PMSUBW
+            0x10 => self.mult_halves(a, b, Halves::Add),       // PMADDH
+            0x11 => self.mult_halves(a, b, Halves::PairAdd),   // PHMADH
+            0x14 => self.mult_halves(a, b, Halves::Sub),       // PMSUBH
+            0x15 => self.mult_halves(a, b, Halves::PairSub),   // PHMSBH
+            0x1C => self.mult_halves(a, b, Halves::Set),       // PMULTH
+            // PDIVBW: each word of rs divided by rt's low halfword (signed); quotients in LO,
+            // remainders in HI (dividing by 0 gives -1, or 1 for a negative number, and the
+            // number itself as the remainder)
+            0x1D => {
+                let (x, d) = (words(a), b as u16 as i16 as i32 as u32);
+                let qr: [(u32, u32); 4] = std::array::from_fn(|k| div32(x[k], d));
+                self.lo = from_words(qr.map(|(q, _)| q));
+                self.hi = from_words(qr.map(|(_, r)| r));
+                return Ok(());
+            }
             // PSLLVW / PSRLVW: shift words 0 and 2 by their own amounts, sign-extend to 64 bits
             0x02 | 0x03 => {
                 let (x, y) = (words(a), words(b));
@@ -243,6 +290,7 @@ impl Ee {
 
     fn mmi3(&mut self, i: u32, rd: usize, a: u128, b: u128) -> Result<(), Stop> {
         let v = match (i >> 6) & 31 {
+            0x00 => self.madd_words(a, b, true, false), // PMADDUW
             // PSRAVW: arithmetic shift words 0 and 2 by their own amounts
             0x03 => {
                 let (x, y) = (words(a), words(b));
@@ -283,5 +331,55 @@ impl Ee {
         };
         self.set128(rd, v);
         Ok(())
+    }
+}
+
+/// The halfword multiplies: what each product does to its word of HI/LO.
+enum Halves { Set, Add, Sub, PairAdd, PairSub }
+
+impl Ee {
+    /// PMADDW / PMSUBW / PMADDUW: words 0 and 2 multiplied (as 64-bit numbers), added to or
+    /// taken from HI:LO's words 0 and 2, which get the 32-bit halves sign-extended; rd gets the
+    /// two 64-bit answers.
+    fn madd_words(&mut self, a: u128, b: u128, unsigned: bool, sub: bool) -> u128 {
+        let (x, y) = (words(a), words(b));
+        let (h, l) = (words(self.hi), words(self.lo));
+        let f = |k: usize| {
+            let acc = (h[k] as u64) << 32 | l[k] as u64;
+            let p = if unsigned { x[k] as u64 * y[k] as u64 } else { (x[k] as i32 as i64 * y[k] as i32 as i64) as u64 };
+            if sub { acc.wrapping_sub(p) } else { acc.wrapping_add(p) }
+        };
+        let (s0, s2) = (f(0), f(2));
+        self.lo = from_dwords(sext32(s0 as u32), sext32(s2 as u32));
+        self.hi = from_dwords(sext32((s0 >> 32) as u32), sext32((s2 >> 32) as u32));
+        from_dwords(s0, s2)
+    }
+
+    /// PMULTH / PMADDH / PMSUBH / PHMADH / PHMSBH: the 8 signed halfword products go to the
+    /// words of LO and HI in the order LO0 LO1 HI0 HI1 LO2 LO3 HI2 HI3 (set, added or taken
+    /// away), or for the pair forms each pair's sum (or difference, odd minus even) goes to
+    /// the even word and the odd product (inverted for PHMSBH, as on a real PS2) to the odd
+    /// word. rd gets LO0, HI0, LO2, HI2.
+    fn mult_halves(&mut self, a: u128, b: u128, op: Halves) -> u128 {
+        let (x, y) = (halves(a), halves(b));
+        let p: [u32; 8] = std::array::from_fn(|k| (x[k] as i16 as i32).wrapping_mul(y[k] as i16 as i32) as u32);
+        let (mut h, mut l) = (words(self.hi), words(self.lo));
+        // where product k goes: (HI?, word)
+        const TO: [(bool, usize); 8] = [(false, 0), (false, 1), (true, 0), (true, 1), (false, 2), (false, 3), (true, 2), (true, 3)];
+        for (k, &(hi, w)) in TO.iter().enumerate() {
+            let r = if hi { &mut h[w] } else { &mut l[w] };
+            *r = match op {
+                Halves::Set => p[k],
+                Halves::Add => r.wrapping_add(p[k]),
+                Halves::Sub => r.wrapping_sub(p[k]),
+                Halves::PairAdd if k % 2 == 0 => p[k + 1].wrapping_add(p[k]),
+                Halves::PairSub if k % 2 == 0 => p[k + 1].wrapping_sub(p[k]),
+                Halves::PairAdd => p[k],
+                Halves::PairSub => !p[k],
+            };
+        }
+        self.hi = from_words(h);
+        self.lo = from_words(l);
+        from_words([l[0], h[0], l[2], h[2]])
     }
 }

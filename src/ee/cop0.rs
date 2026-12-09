@@ -49,7 +49,18 @@ pub struct Cop0 {
     pub regs: [u32; 32],
     /// The 48 TLB entries (see `tlb.rs` for how they're used).
     pub tlb: [TlbEntry; 48],
+    /// The performance counters (register 25, through MFPS/MTPS and MFPC/MTPC): the control
+    /// register PCCR and the two counters PCR0 and PCR1.
+    pub pccr: u32,
+    pub pcr: [u32; 2],
 }
+
+/// PCCR: bit 31 (CTE) lets the counters count; bits 1-4 / 11-14 say in which modes counter 0 /
+/// 1 counts (EXL, kernel, supervisor, user), bits 5-9 / 15-19 what it counts (1 = processor
+/// cycles, 16 = nothing). The other bits stay 0 (a real PS2 reads back 0x000FFBFE after
+/// writing 0x7FFFFFFF: ps2autotests cpu/ee_cop0/performance).
+pub const PCCR_CTE: u32 = 1 << 31;
+const PCCR_BITS: u32 = 0x800F_FBFE;
 
 impl Default for Cop0 {
     fn default() -> Self { Cop0::new() }
@@ -61,13 +72,37 @@ impl Cop0 {
         // at power on: exception handlers in the BIOS, and "handling a reset"
         regs[STATUS] = STATUS_BEV | STATUS_ERL;
         regs[PRID] = R5900_PRID;
-        Cop0 { regs, tlb: [TlbEntry::default(); 48] }
+        Cop0 { regs, tlb: [TlbEntry::default(); 48], pccr: 0, pcr: [0; 2] }
     }
 
     /// One instruction's worth of time passed.
     pub fn tick(&mut self) {
         self.regs[COUNT] = self.regs[COUNT].wrapping_add(1);
         if self.regs[COUNT] == self.regs[COMPARE] { self.regs[CAUSE] |= CAUSE_IP7; }
+        if self.pccr & PCCR_CTE != 0 { self.count_cycles(); }
+    }
+
+    /// The performance counters set to count processor cycles in the mode the CPU is in count
+    /// one. (The other events, like cache misses, aren't counted.)
+    fn count_cycles(&mut self) {
+        let s = self.regs[STATUS];
+        // the mode's bit: EXL (1), kernel (2), supervisor (3) or user (4), from Status.KSU
+        let mode = if s & (STATUS_EXL | STATUS_ERL) != 0 { 1 } else { [2, 3, 4, 2][((s >> 3) & 3) as usize] };
+        for k in 0..2 {
+            let spec = self.pccr >> (10 * k);
+            if (spec >> 5) & 31 == 1 && spec & (1 << mode) != 0 { self.pcr[k] = self.pcr[k].wrapping_add(1); }
+        }
+    }
+
+    /// MFPS (`pc` false: PCCR, whichever specifier) / MFPC (`pc` true: PCR0 or PCR1, by the
+    /// specifier's low bit).
+    pub fn read_perf(&self, pc: bool, spec: u32) -> u32 {
+        if pc { self.pcr[(spec & 1) as usize] } else { self.pccr }
+    }
+
+    /// MTPS (only specifier 0 writes PCCR) / MTPC.
+    pub fn write_perf(&mut self, pc: bool, spec: u32, v: u32) {
+        if pc { self.pcr[(spec & 1) as usize] = v } else if spec == 0 { self.pccr = v & PCCR_BITS }
     }
 
     pub fn set_interrupt_lines(&mut self, int0: bool, int1: bool) {
@@ -130,9 +165,12 @@ impl Ee {
             }
             // MFC0 / MTC0: copy a COP0 register to/from a normal register
             0x00 => {
-                let v = if rd == RANDOM { self.cop0.random() } else { self.cop0.regs[rd] };
+                // (register 25 is the performance counters: bit 0 picks a counter or the
+                // control register, bits 1-5 which one)
+                let v = if rd == RANDOM { self.cop0.random() } else if rd == 25 { self.cop0.read_perf(i & 1 != 0, (i >> 1) & 31) } else { self.cop0.regs[rd] };
                 self.set(rt, sext32(v));
             }
+            0x04 if rd == 25 => self.cop0.write_perf(i & 1 != 0, (i >> 1) & 31, self.r(rt) as u32),
             0x04 => {
                 let asid = self.cop0.regs[ENTRYHI] & 0xFF;
                 self.cop0.write(rd, self.r(rt) as u32);
