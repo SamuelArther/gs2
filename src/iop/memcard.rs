@@ -172,12 +172,21 @@ impl Memcard {
         Memcard { data, term: 0x55, addr: 0, page: 0, dirty: false, commands: 0 }
     }
 
-    /// A freshly formatted card (formatted at `time`): the superblock, the indirect FAT and
-    /// the FAT, and an empty root directory; the rest erased.
+    /// A freshly formatted card (formatted at `time`), exactly as the PS2's own memory card
+    /// driver (MCMAN, run by the BIOS browser's "Format") leaves one: blocks 0-5 programmed
+    /// (the superblock, the indirect FAT, the FAT, the root directory, and every unused page
+    /// in them as 0xFF with its error-correcting code), a copy of the superblock at the start
+    /// of the last block (MCMAN's first backup block, the rest of it 0xFF with codes too), and
+    /// everything else left erased. (`tests` checks it byte for byte against a card OSDSYS
+    /// formatted.)
     pub fn formatted(time: [u8; 8]) -> Memcard {
         let mut card = Memcard::blank();
-        // the superblock
-        let mut sb = [0u8; 2 * PAGE];
+        let ff = [0xFFu8; 2 * PAGE];
+        let backup = BACKUP_BLOCK1 * (BLOCK_PAGES / CLUSTER_PAGES) as u32;
+        for c in (0..6 * (BLOCK_PAGES / CLUSTER_PAGES) as u32).chain(backup..backup + 8) { card.write_cluster(c, &ff); }
+        // the superblock (what MCMAN doesn't fill in stays 0xFF)
+        let mut sb = [0xFFu8; 2 * PAGE];
+        sb[..0x17C].fill(0);
         sb[..28].copy_from_slice(b"Sony PS2 Memory Card Format ");
         sb[0x1C..0x23].copy_from_slice(b"1.2.0.0");
         let put16 = |b: &mut [u8], at: usize, v: u16| b[at..at + 2].copy_from_slice(&v.to_le_bytes());
@@ -195,8 +204,18 @@ impl Memcard {
         put32(&mut sb, 0x50, IFC_CLUSTER);
         for i in 0..32 { put32(&mut sb, 0xD0 + 4 * i, 0xFFFF_FFFF); }
         sb[0x150] = 2; // a PS2 card
-        sb[0x151] = 0x52;
+        // the card's flags as MCMAN sets them: 0x01 ECC, 0x02, 0x08 may have bad blocks, 0x20
+        sb[0x151] = 0x2B;
+        // MCMAN's own figures after the documented fields: the cluster size in bytes, FAT
+        // entries per cluster, clusters per block, -1, and at 0x170 the clusters it lets
+        // files have (8001)
+        put32(&mut sb, 0x154, (CLUSTER_PAGES * PAGE) as u32);
+        put32(&mut sb, 0x158, 256);
+        put32(&mut sb, 0x15C, (BLOCK_PAGES / CLUSTER_PAGES) as u32);
+        put32(&mut sb, 0x160, 0xFFFF_FFFF);
+        put32(&mut sb, 0x170, 8001);
         card.write_cluster(0, &sb);
+        card.write_cluster(backup, &sb);
         // the indirect FAT: the FAT's clusters
         let mut ifc = [0xFFu8; 2 * PAGE];
         for i in 0..FAT_CLUSTERS { put32(&mut ifc, 4 * i as usize, IFC_CLUSTER + 1 + i); }

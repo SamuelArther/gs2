@@ -120,11 +120,14 @@ fn a_formatted_card() {
     assert_eq!((word(0x30), word(0x34), word(0x38), word(0x3C)), (8192, 41, 8135, 0));
     assert_eq!((word(0x40), word(0x44), word(0x50)), (1023, 1022, 8));
     assert_eq!(word(0xD0), 0xFFFF_FFFF, "no bad blocks");
-    assert_eq!((sb[0x150], sb[0x151]), (2, 0x52));
+    assert_eq!((sb[0x150], sb[0x151]), (2, 0x2B));
     // every written page has its codes in the spare area; the rest are erased
     let page0 = &c.data[..PAGE];
     assert_eq!(&c.data[PAGE..PAGE + 12], &spare(page0)[..12]);
-    assert!(c.data[(2 * RAW_PAGE)..(16 * RAW_PAGE)].iter().all(|&b| b == 0xFF), "clusters 1-7 erased");
+    // unused pages in the programmed blocks: 0xFF with the codes for 0xFF
+    assert_eq!(&c.data[2 * RAW_PAGE..3 * RAW_PAGE - 4], [&[0xFFu8; 512][..], &[0x77, 0x7F, 0x7F].repeat(4)].concat());
+    assert!(c.data[96 * RAW_PAGE..16368 * RAW_PAGE].iter().all(|&b| b == 0xFF), "the rest erased");
+    assert_eq!(&c.data[16368 * RAW_PAGE..16369 * RAW_PAGE], &c.data[..RAW_PAGE], "the superblock's copy");
     // the FAT: the root directory's cluster is a one-cluster chain, the rest free
     assert_eq!(fat_entry(&c, 0), FAT_LAST);
     assert_eq!(fat_entry(&c, 1), FAT_FREE);
@@ -138,6 +141,24 @@ fn a_formatted_card() {
     assert_eq!(u16::from_le_bytes([root[512], root[513]]), 0xA426);
     assert_eq!(&root[512 + 0x40..512 + 0x43], b"..\0");
     assert!(!c.dirty, "nothing to save yet");
+}
+
+/// FNV-1a, 64-bit: a fingerprint of a whole card image.
+fn fnv(data: &[u8]) -> u64 {
+    data.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
+}
+
+#[test]
+fn formatted_exactly_as_the_ps2_formats_a_card() {
+    // The BIOS (SCPH-30001, OSDSYS's browser: "Unformatted. Format now?" Yes) formatting a blank
+    // card in GS2 on 2026-12-09 with the emulated clock at 2026-12-01 12:00:36, the time it
+    // put in the root directory. That image (8,650,752 bytes, MD5
+    // 3e41e1a2c8d4c19b35cc6d801644b87e) has this fingerprint; GS2's own formatting, given the
+    // same time, makes the same card to the byte: the superblock (card flags 0x2B, MCMAN's
+    // figures after 0x154, 0xFF after 0x17C), its copy in the last block, the FAT, the root
+    // directory, and the inverted error-correcting codes of every programmed page.
+    let c = Memcard::formatted(card_time(36, 0, 12, 1, 12, 2026));
+    assert_eq!(fnv(&c.data), 0xD69F_0D71_64B2_678A);
 }
 
 #[test]
