@@ -6,8 +6,9 @@ Mode7 (SNES), PSXP (PS1) and NUS0 (N64).
 
 > Status: work in progress. Both CPUs run the real BIOS: the EE and the IOP start up, shake hands
 > over the SIF, the IOP boots its kernel and modules, and the PS2's menu program (OSDSYS) starts and
-> loads its fonts, sounds, textures and icons through the IOP. It stops where OSDSYS first needs
-> VU0. No picture, no sound.
+> loads its fonts, sounds, textures and icons through the IOP, then plays its boot animation with
+> both vector units: VU0 for its maths, VU1 microprograms fed by VIF1, and GS packets streaming
+> through the GIF. There's no GS yet, so no picture (and no sound).
 
 ## The goal
 
@@ -95,8 +96,13 @@ open fd = -6
 5. OSDSYS reads about 6 MB of files from the ROM through the IOP's file server (fonts, sounds,
    textures, icons, the time zone list), sets up sound, and looks for the DVD player ROM (rom1),
    which isn't there.
-6. After about 392 million EE instructions (1.3 seconds of PS2 time) it runs its first VU0
-   "macro mode" instruction (`0x4be5233d` at 0x00265920), which GS2 can't do yet, and stops.
+6. After about 392 million EE instructions (1.3 seconds of PS2 time) it starts its boot
+   animation: VU0 "macro mode" maths (COP2), 7 microprograms uploaded to VU1 through VIF1 (MPG)
+   and started there, and every frame sent to the GS through the GIF, mostly as VIF1 DIRECT
+   packets over DMA channel 1 (about 1.8 million quadwords and 78,000 GS packets by 1 billion
+   instructions). Between frames the EE sits in the kernel's idle loop waiting for VBLANK.
+   It keeps going like that for as long as it's left running (checked to 4 billion
+   instructions): the next thing it needs is a GS to draw on.
 
 The IOP's text is collected by watching its modules call IOMAN's `write` to stdout (and the
 kernel's `Kprintf`) through their import tables: that's the same text a PS2 development kit
@@ -121,10 +127,19 @@ The CPU tests hand-assemble a few instructions each and check the answers:
   SIO2 with nothing plugged in, the printf listener.
 - SIF: the flag registers' set/clear rules, a block from EE to IOP and from IOP to EE through
   the real DMA channels (with the quadword padding), and a block bigger than the FIFO.
+- VU (VU0 and VU1): the VU's own float rules (no infinities or denormals, chopping, the adder's
+  one guard bit, MADD rounding twice, the overflow/underflow/sticky flags), every upper and lower
+  instruction, the EFU's series (ESIN, EATAN, EEXP...), the micro-mode pipeline (FMAC latency 4
+  with per-field stalls, flags showing up 4 cycles later, Q after 7/13 cycles, integer load and
+  branch hazards, the I/E/D/T/M bits), VU0's window onto VU1's registers, and macro mode from
+  the EE (QMFC2/QMTC2 interlocks, VCALLMS, BC2x).
+- VIF and GIF: every VIFcode (UNPACK in every format with masks, modes and the cycle register,
+  MPG, MSCAL/MSCNT with VIF1's double buffer, DIRECT), GIFtag parsing in all three formats.
 
-Three more tests boot the real BIOS: the EE's start-up, the IOP's start-up and the handshake
-(checking the SBUS registers and the IOP's own text), and OSDSYS loading its files through the
-IOP. They skip themselves if there's no BIOS.
+Four more tests boot the real BIOS: the EE's start-up, the IOP's start-up and the handshake
+(checking the SBUS registers and the IOP's own text), OSDSYS loading its files through the IOP,
+and OSDSYS's boot animation running on VU0, VU1, VIF1 and the GIF for a billion instructions.
+They skip themselves if there's no BIOS.
 
 ## What's there so far
 
@@ -132,7 +147,10 @@ IOP. They skip themselves if there's no BIOS.
 | --- | --- | --- |
 | EE core | Toshiba/Sony R5900 (MIPS III + some MIPS IV, 128-bit registers), 294.912 MHz | Integer instructions, the common MMI ones, COP0, exceptions and interrupts |
 | FPU | The EE's float unit (not quite IEEE: no infinity, chops instead of rounding) | The BIOS's start-up ones |
-| VU0 | Vector unit 0, as "COP2" | Moving registers in and out, a handful of instructions |
+| VU0, VU1 | The two vector units (VU0 also as the EE's "COP2") | Done: every instruction, micro mode with the real pipeline timing, macro mode (no pipeline timing yet) |
+| VIF0, VIF1 | Unpack data into the VUs' memories and start their programs | Every VIFcode; finish at once (no stalls yet), VIF1 can't read back from the GS yet |
+| GIF | The way into the GS (PATH1/2/3) | Reads and counts GS packets; there's no GS to give them to yet |
+| EE DMAC | 10 channels | VIF0, VIF1, GIF (normal + chain) and SIF0/SIF1; they finish at once, no timing yet |
 | Memory | 32 MB RAM, 4 MB BIOS, 16 KB scratchpad | Done (no TLB yet: the kernel's usual layout is built in) |
 | Timers, INTC, RAM setup | The bits of hardware the BIOS sets up first | Working enough for the BIOS (+ VBLANK interrupts) |
 | IOP core | LSI R3000A (MIPS I, the PS1's CPU), 36.864 MHz: one instruction for every 8 of the EE's | Done: every MIPS I instruction, load delays, COP0, exceptions, interrupts |
@@ -142,7 +160,7 @@ IOP. They skip themselves if there's no BIOS.
 | SIF | SBUS registers + SIF0/SIF1 DMA between EE and IOP | Done (SIF2 not yet) |
 | SIO2 | Controllers and memory cards | Nothing plugged in |
 | CDVD, SPU2, USB, DEV9 | The disc drive, sound, ... | Stubs that look idle |
-| DMA, GIF, VIF, IPU | Everything else that moves data around | Remembered but not doing anything yet |
+| GS, IPU | Drawing, MPEG decoding | Registers remembered, nothing drawn yet |
 
 What's different about the PS2's IOP compared with a PS1 (all in `src/iop/`): PRId says 0x1F;
 there's no GTE; three extra 32-bit timers; six extra DMA channels (SIF0/1, SPU2 core 1, DEV9,
@@ -157,13 +175,13 @@ is in the order those three need things:
 
 | # | Part | Why |
 | --- | --- | --- |
-| 1 | VU0 macro mode (COP2) | OSDSYS stops on it now; the GTAs do their 3D maths with it |
-| 2 | DMAC + GIF, properly | OSDSYS already waits on GIF DMA (channel 2); everything on screen goes this way |
+| ~~1~~ | ~~VU0 macro mode, VU1, VIF, GIF packets~~ | Done: OSDSYS's boot animation runs on them |
+| 2 | DMAC, properly | Every channel, with timing, stalls, MFIFO and the interrupts games wait on |
 | 3 | EE TLB | OSDSYS already uses mapped addresses (0xFFFFxxxx); games set up their own mappings |
 | 4 | CDVD drive + disc images | Booting a disc: SYSTEM.CNF, the game's ELF, reading sectors (N/S commands, IRQ 2) |
-| 5 | IOP reboot with the game's modules | The GTAs load their own IOP modules (IOPRP image, sound/streaming drivers) from the disc |
-| 6 | SIF RPC under load + CDVD streaming | The GTAs stream the city, cars and radio from the disc all the time |
-| 7 | VU1 + VIF1 + GS | RenderWare draws with VU1 microcode through VIF1/GIF into the GS |
+| 5 | GS | The first pixels: OSDSYS's animation and menu, then RenderWare's VU1 output |
+| 6 | IOP reboot with the game's modules | The GTAs load their own IOP modules (IOPRP image, sound/streaming drivers) from the disc |
+| 7 | SIF RPC under load + CDVD streaming | The GTAs stream the city, cars and radio from the disc all the time |
 | 8 | SPU2 + ADPCM streaming | Radio stations, voices and sound effects |
 | 9 | IPU | The intro movies (MPEG-2) |
 | 10 | Pads, then memory cards (SIO2 with devices) | Playing, then saving |

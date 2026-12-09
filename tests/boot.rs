@@ -1,6 +1,7 @@
 //! Boot the real PS2 BIOS (if there is one in ~/.gs2/bios/) and check how far it gets: the EE's
 //! own start-up, the IOP's start-up and the handshake between the two, and then the PS2's menu
-//! program (OSDSYS) starting and loading its files from the BIOS ROM through the IOP.
+//! program (OSDSYS) starting, loading its files from the BIOS ROM through the IOP, and playing
+//! its boot animation with VU0, VU1, VIF1 and the GIF.
 //! Skips (and says so) when there's no BIOS, because GS2 can't come with one.
 
 use gs2::ee::Stop;
@@ -90,9 +91,9 @@ fn the_iop_boots_and_shakes_hands_with_the_ee() {
 #[test]
 fn osdsys_runs_and_loads_its_files_through_the_iop() {
     let Some(mut ps2) = boot() else { return };
-    // How far the BIOS gets today: OSDSYS restarts the IOP with its own modules, loads its
-    // fonts, sounds, textures and icons from the ROM, sets up sound, looks for the DVD player
-    // ROM (rom1), and then uses VU0 for the first time, which GS2 can't do yet.
+    // OSDSYS restarts the IOP with its own modules, loads its fonts, sounds, textures and
+    // icons from the ROM, sets up sound and looks for the DVD player ROM (rom1). (Right after
+    // this it starts using VU0: see the next test.)
     let stop = run_until(&mut ps2, 600_000_000, |p| p.ee.steps % 10_000 == 0 && p.bus.iop_io.console.contains("rom1:DVDID"));
     let (ee, iop) = (&ps2.bus.io.console, &ps2.bus.iop_io.console);
     println!("stopped: {stop:?}\nafter {} EE / {} IOP instructions\nIOP printed:\n{iop}", ps2.ee.steps, ps2.iop.steps);
@@ -106,4 +107,24 @@ fn osdsys_runs_and_loads_its_files_through_the_iop() {
     assert!(iop.contains("open name rom1:DVDID"), "and went looking for the DVD player");
     assert!(ps2.bus.sif.words_to_ee > 1_000_000, "about 6 MB came from the IOP");
     assert!(ps2.bus.iop_io.sio2.transfers > 0, "the pad driver talked to SIO2 (nothing plugged in)");
+}
+
+#[test]
+fn osdsys_plays_its_boot_animation_with_the_vector_units() {
+    let Some(mut ps2) = boot() else { return };
+    // After loading its files OSDSYS does its 3D maths with VU0 (macro mode, COP2), uploads
+    // microprograms to VU1 through VIF1 and draws every frame through the GIF (VIF1 DIRECT and
+    // VU1's XGKICK). One billion instructions is about 3.4 seconds of PS2 time.
+    let stop = run_until(&mut ps2, 1_000_000_000, |_| false);
+    let b = &ps2.bus;
+    println!("stopped: {stop:?} after {} EE instructions\nVU1 programs {}, VU1 pairs {}, VIF1 DIRECT qwords {}, GIF packets {}, GS register writes {}, image qwords {}, DMA moved {:?}",
+        ps2.ee.steps, b.vif1.programs_started, b.vu1.pairs, b.vif1.direct_qwords, b.gif.packets, b.gif.gs_writes, b.gif.image_qwords, b.dmac.moved);
+    assert_eq!(stop, None);
+    assert!(b.vif1.programs_started >= 7, "VIF1 started VU1 microprograms");
+    assert!(b.vu1.pairs > 0, "VU1 ran its microcode");
+    assert!(b.vif1.mpg_pairs > 0, "VIF1 uploaded microcode (MPG)");
+    assert!(b.vif1.direct_qwords > 1_000_000, "VIF1 sent GS packets straight to the GIF");
+    assert!(b.gif.packets > 50_000, "the GIF read every frame's packets");
+    assert!(b.gif.image_qwords > 10_000, "and the textures going to the GS");
+    assert!(b.dmac.moved[1] > 1_000_000 && b.dmac.moved[2] > 20_000, "DMA channels 1 and 2 did the moving");
 }
