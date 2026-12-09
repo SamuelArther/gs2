@@ -7,15 +7,15 @@
   "suites": [
     {
       "name": "Unit tests",
-      "expected": 248,
-      "executed": 248,
-      "pass": 248,
+      "expected": 249,
+      "executed": 249,
+      "pass": 249,
       "fail": 0,
       "skip": 0,
       "missing": 0,
-      "commit": "8b30b9c",
+      "commit": "f3e8f50",
       "date": "2026-12-09",
-      "command": "cargo test --release --lib (inside python tools/verify.py)",
+      "command": "python tools/verify.py (clean worktree)",
       "where": "local",
       "note": ""
     },
@@ -27,9 +27,9 @@
       "fail": 1,
       "skip": 0,
       "missing": 0,
-      "commit": "8b30b9c",
+      "commit": "f3e8f50",
       "date": "2026-12-09",
-      "command": "python tools/verify.py (GS2_AUTOTESTS=1 cargo test --release)",
+      "command": "python tools/verify.py (clean worktree)",
       "where": "local",
       "note": "vu/lower/efu still open (EATAN of 0: needs real-PS2 measurements)"
     }
