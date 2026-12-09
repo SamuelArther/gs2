@@ -167,7 +167,7 @@ impl Iop {
 
         // the interrupt controller's line: any interrupt that's both raised and unmasked,
         // as long as I_CTRL lets interrupts through at all
-        if bus.iop_io.irq() { self.cause |= CAUSE_INT; } else { self.cause &= !CAUSE_INT; }
+        self.cause = (self.cause & !CAUSE_INT) | CAUSE_INT * bus.iop_io.irq() as u32;
 
         if self.cur_pc & 3 != 0 {
             self.badvaddr = self.cur_pc;
@@ -183,7 +183,7 @@ impl Iop {
                 if self.load.0 == 2 { self.load.1 = n; }
             }
         }
-        let ins = bus.iop_read32(self.cur_pc);
+        let ins = bus.iop_fetch(self.cur_pc);
         if self.listen_for_printf {
             let wrote = tty::listen(self, ins, bus);
             if let (Some(n), true) = (wrote, self.host_tty) { self.tty_return = Some((self.regs[31], n)); }

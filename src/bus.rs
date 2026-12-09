@@ -418,6 +418,18 @@ impl Bus {
     pub fn iop_read8(&mut self, a: u32) -> u8 { self.iop_read::<1>(a) as u8 }
     pub fn iop_read16(&mut self, a: u32) -> u16 { self.iop_read::<2>(a) as u16 }
     pub fn iop_read32(&mut self, a: u32) -> u32 { self.iop_read::<4>(a) }
+
+    /// The IOP reading its next instruction (at a word-aligned `a`): `iop_read32`, with the
+    /// usual case, IOP RAM, read straight from there.
+    #[inline]
+    pub fn iop_fetch(&mut self, a: u32) -> u32 {
+        let phys = if a >= 0xC000_0000 { a } else { a & 0x1FFF_FFFF };
+        if phys <= 0x007F_FFFF {
+            let at = phys as usize & (IOP_RAM_SIZE - 1);
+            return u32::from_le_bytes(self.iop_ram[at..at + 4].try_into().unwrap());
+        }
+        self.iop_read32(a)
+    }
     pub fn iop_write8(&mut self, a: u32, v: u8) { self.iop_write::<1>(a, v as u32) }
     pub fn iop_write16(&mut self, a: u32, v: u16) { self.iop_write::<2>(a, v as u32) }
     pub fn iop_write32(&mut self, a: u32, v: u32) { self.iop_write::<4>(a, v) }
