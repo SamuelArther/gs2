@@ -4,9 +4,10 @@
 Synthesizer. Part of the same family as [Sprite0](https://github.com/SamuelArther/Sprite0) (NES),
 Mode7 (SNES), PSXP (PS1) and NUS0 (N64).
 
-> Status: work in progress. Just the start: the EE's CPU runs the real BIOS through all of its own
-> start-up, then waits for the IOP (the PS2's second CPU), which GS2 doesn't have yet.
-> No picture, no sound.
+> Status: work in progress. Both CPUs run the real BIOS: the EE and the IOP start up, shake hands
+> over the SIF, the IOP boots its kernel and modules, and the PS2's menu program (OSDSYS) starts and
+> loads its fonts, sounds, textures and icons through the IOP. It stops where OSDSYS first needs
+> VU0. No picture, no sound.
 
 ## The goal
 
@@ -23,27 +24,83 @@ cargo build --release
 gs2                         boot the BIOS in ~/.gs2/bios/ for 50 million instructions
 gs2 --bios FILE             boot that BIOS instead
 gs2 --steps N               run N instructions
-gs2 --steps 100 --trace     print every instruction as it runs
+gs2 --steps 100 --trace     print every EE instruction as it runs
+gs2 --trace-iop             print every IOP instruction as it runs (use a small --steps!)
 ```
 
-GS2 runs in the terminal only. When it's done it says how far the BIOS got: where the CPU is,
-how many instructions ran, the last hardware register it touched, and anything the BIOS printed
-on its debug output. With the SCPH-30001 BIOS (v1.10) that's:
+GS2 runs in the terminal only. When it's done it says how far the BIOS got: where both CPUs
+are, how many instructions ran, the state of the SIF and the handshake, the hardware registers
+touched most, and everything both CPUs printed on their debug outputs. With the SCPH-30001 BIOS
+(v1.10) and `--steps 500000000`, the EE says:
 
 ```
 # Initialize memory (rev:3.42, ctm:393Mhz, cpuclk:295Mhz )
 # Total accessable memory size: 32 MB (B:2:8:0) (342:2:7c30)
-# TLB spad=0 kernel=1:12 default=13:30 extended=31:38
-# Initialize Start.
-# Initialize GS ...
 ...
 # Initialize Done.
 
 EE DECI2 Manager version 0.06 May 11 2000 18:08:48
   CPUID=2e20, BoardID=0, ROMGEN=2000-0727, 32M
+...
+# Restart Without Memory Clear Done.
 ```
 
-and then it sits waiting for the IOP to say hello (it keeps reading `SBUS_SMFLG`, 0x1000F230).
+and the IOP says (shortened):
+
+```
+PlayStation 2 ======== Hard reset boot
+ ROMGEN=2000-0727, IOP info (CPUID=1f, CACH_CONFIG=1edd8, 2MB, IOP mode)
+ <20000727-013725,ROMconf,PS20110AC20000727.bin:12608>
+
+IOP Realtime Kernel Ver.0.9.1
+    Copyright 1999 (C) Sony Computer Entertainment Inc.
+Reboot service module.(99/11/10)
+cdvd driver module version 0.1.1 (C)SCEI
+Load File service.(99/11/05)
+Multi Threaded Fileio module.(99/11/15)
+iop heap service (99/11/03)
+loadelf: fname rom0:OSDSYS secname all
+...
+Loaded, rom0:OSDSYS
+start address 0x100008
+Get Reboot Request From EE
+...
+PlayStation 2 ======== Update reboot complete
+cdvdman Init
+clearspu: completed
+Pad driver. for OSD (2000/07/19 23:52) 392, 128
+...
+open name rom0:FONTM flag 1 data 48278
+open fd = 2
+...                                   (about 80 files: fonts, sounds, textures, icons)
+open name rom0:TZLIST flag 1 data 48278
+open fd = 2
+...
+open name rom1:DVDID flag 1 data 48278
+open fd = -6
+```
+
+### How far the boot gets
+
+1. The EE runs all of its own start-up (about 30 million instructions) and starts asking the IOP
+   whether it's ready (`SBUS_SMFLG`).
+2. Meanwhile the IOP boots from the same ROM (it tells itself apart from the EE by its PRId,
+   0x1F), sets up its hardware, starts its kernel and loads its modules from the ROM.
+3. The handshake, with nothing faked: the EE hands the IOP its buffer address (MSCOM) and sets
+   MSFLG 0x10000; the IOP sets SMFLG 0x10000 ("SIF ready") and 0x20000 ("SIF commands ready");
+   from then on they talk with SIF DMA (EE channels 5/6, IOP channels 9/10).
+4. The EE asks the IOP to load OSDSYS (the menu program) from the ROM; about 300 KB come over
+   SIF0 and the EE jumps to it. OSDSYS asks the IOP to reboot with its own set of modules
+   (sound, pads, the disc drive...), which it does.
+5. OSDSYS reads about 6 MB of files from the ROM through the IOP's file server (fonts, sounds,
+   textures, icons, the time zone list), sets up sound, and looks for the DVD player ROM (rom1),
+   which isn't there.
+6. After about 392 million EE instructions (1.3 seconds of PS2 time) it runs its first VU0
+   "macro mode" instruction (`0x4be5233d` at 0x00265920), which GS2 can't do yet, and stops.
+
+The IOP's text is collected by watching its modules call IOMAN's `write` to stdout (and the
+kernel's `Kprintf`) through their import tables: that's the same text a PS2 development kit
+shows on its TTY. See `src/iop/tty.rs`.
 
 ## Tests
 
@@ -51,10 +108,23 @@ and then it sits waiting for the IOP to say hello (it keeps reading `SBUS_SMFLG`
 cargo test
 ```
 
-The CPU tests hand-assemble a few instructions each and check the answers: delay slots, branch
-likely, 128-bit LQ/SQ, sign extension, unaligned loads and stores, MULT/DIV and their odd cases,
-the second multiplier (MULT1/DIV1), MMI instructions, exceptions, the FPU's non-IEEE rounding.
-One more test boots the real BIOS up to the IOP handshake; it skips itself if there's no BIOS.
+The CPU tests hand-assemble a few instructions each and check the answers:
+
+- EE: delay slots, branch likely, 128-bit LQ/SQ, sign extension, unaligned loads and stores,
+  MULT/DIV and their odd cases, the second multiplier (MULT1/DIV1), MMI instructions,
+  exceptions, the FPU's non-IEEE rounding.
+- IOP: the load delay slot (and what beats it: a write in the slot, a second load), LWL/LWR
+  merging with a load still in flight, SWL/SWR, branch delay slots, BLTZAL linking when it
+  doesn't branch, divide by zero, exceptions in delay slots, the BIOS exception vector and RFE,
+  interrupts through I_STAT/I_MASK/I_CTRL, cache isolation, the IOP's memory map, PRId.
+- IOP hardware: timers (targets, wrapping, one-shot, dividers), the DMA interrupt flags, VBLANK,
+  SIO2 with nothing plugged in, the printf listener.
+- SIF: the flag registers' set/clear rules, a block from EE to IOP and from IOP to EE through
+  the real DMA channels (with the quadword padding), and a block bigger than the FIFO.
+
+Three more tests boot the real BIOS: the EE's start-up, the IOP's start-up and the handshake
+(checking the SBUS registers and the IOP's own text), and OSDSYS loading its files through the
+IOP. They skip themselves if there's no BIOS.
 
 ## What's there so far
 
@@ -64,19 +134,40 @@ One more test boots the real BIOS up to the IOP handshake; it skips itself if th
 | FPU | The EE's float unit (not quite IEEE: no infinity, chops instead of rounding) | The BIOS's start-up ones |
 | VU0 | Vector unit 0, as "COP2" | Moving registers in and out, a handful of instructions |
 | Memory | 32 MB RAM, 4 MB BIOS, 16 KB scratchpad | Done (no TLB yet: the kernel's usual layout is built in) |
-| Timers, INTC, RAM setup | The bits of hardware the BIOS sets up first | Working enough for the BIOS |
-| DMA, GIF, VIF, IPU, SIF | Everything that moves data around | Remembered but not doing anything yet |
+| Timers, INTC, RAM setup | The bits of hardware the BIOS sets up first | Working enough for the BIOS (+ VBLANK interrupts) |
+| IOP core | LSI R3000A (MIPS I, the PS1's CPU), 36.864 MHz: one instruction for every 8 of the EE's | Done: every MIPS I instruction, load delays, COP0, exceptions, interrupts |
+| IOP memory | 2 MB RAM, 1 KB scratchpad, the same BIOS ROM | Done |
+| IOP INTC, timers | I_STAT/I_MASK/I_CTRL, 6 timers (3 x 16-bit, 3 x 32-bit) | Done (timer gates not yet) |
+| IOP DMA | 13 channels | Registers and interrupts; SIF0/SIF1/OTC really move data, the rest finish at once |
+| SIF | SBUS registers + SIF0/SIF1 DMA between EE and IOP | Done (SIF2 not yet) |
+| SIO2 | Controllers and memory cards | Nothing plugged in |
+| CDVD, SPU2, USB, DEV9 | The disc drive, sound, ... | Stubs that look idle |
+| DMA, GIF, VIF, IPU | Everything else that moves data around | Remembered but not doing anything yet |
+
+What's different about the PS2's IOP compared with a PS1 (all in `src/iop/`): PRId says 0x1F;
+there's no GTE; three extra 32-bit timers; six extra DMA channels (SIF0/1, SPU2 core 1, DEV9,
+SIO2) with their own DPCR2/DICR2 and the DMACEN/DMACINTEN switches; I_CTRL in front of the
+interrupts (reading it turns them off); SIO2 instead of the PS1's SIO0; the SIF. PS1 mode isn't
+emulated: GS2's IOP is always in PS2 mode.
 
 ## What's next
 
-| Part | What it is |
-| --- | --- |
-| IOP | The PS2's second CPU, a PS1 CPU (MIPS R3000A). Next up: the BIOS is waiting for it |
-| SIF | How the EE and IOP talk to each other (DMA channels 5 and 6) |
-| DMAC | The DMA controller, properly |
-| GS | The Graphics Synthesizer: draws everything |
-| VU0/VU1 | The vector units, properly |
-| SPU2, CDVD, pads, memory cards | Sound, the disc drive, controllers, saves |
+GS2's first big goal is playing GTA III, Vice City and San Andreas (NTSC-U) properly, so this
+is in the order those three need things:
+
+| # | Part | Why |
+| --- | --- | --- |
+| 1 | VU0 macro mode (COP2) | OSDSYS stops on it now; the GTAs do their 3D maths with it |
+| 2 | DMAC + GIF, properly | OSDSYS already waits on GIF DMA (channel 2); everything on screen goes this way |
+| 3 | EE TLB | OSDSYS already uses mapped addresses (0xFFFFxxxx); games set up their own mappings |
+| 4 | CDVD drive + disc images | Booting a disc: SYSTEM.CNF, the game's ELF, reading sectors (N/S commands, IRQ 2) |
+| 5 | IOP reboot with the game's modules | The GTAs load their own IOP modules (IOPRP image, sound/streaming drivers) from the disc |
+| 6 | SIF RPC under load + CDVD streaming | The GTAs stream the city, cars and radio from the disc all the time |
+| 7 | VU1 + VIF1 + GS | RenderWare draws with VU1 microcode through VIF1/GIF into the GS |
+| 8 | SPU2 + ADPCM streaming | Radio stations, voices and sound effects |
+| 9 | IPU | The intro movies (MPEG-2) |
+| 10 | Pads, then memory cards (SIO2 with devices) | Playing, then saving |
+| 11 | Cycle timing on both CPUs | The GTAs are sensitive to EE/IOP/VU timing |
 
 ## License
 
