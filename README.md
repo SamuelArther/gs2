@@ -18,7 +18,8 @@ Mode7 (SNES), PSXP (PS1) and NUS0 (N64).
 > emulated MPEG decoder (IPU) and drawn by the GS. A DualShock 2 is plugged into the first
 > controller port (`--press` holds its buttons at set times; there's no window to play in
 > yet). The sound chip makes the PS2's sound (`--wav` saves it): OSDSYS's boot sound with its
-> reverb. A memory card is in slot 1 (`~/.gs2/memcards/slot1.ps2`, formatted the first time).
+> reverb. A memory card is in slot 1 (`~/.gs2/memcards/slot1.ps2`, blank the first time), but the BIOS
+> doesn't accept it yet (see Memory cards below).
 
 ## The goal
 
@@ -140,7 +141,7 @@ just as the menu would after its animation. From there it's all the game and the
    over sectors at the disc's speed through IOP DMA channel 3, ending each read with IRQ 2.
    The disc's own IOP kernel (version 2.1) starts.
 2. It loads SIO2MAN, PADMAN, LIBSD, SDRDRV, MCMAN and MCSERV from `cdrom0:\SYSTEM\`.
-3. The sound library starts up the SPU2 (waiting for STATX to say no DMA is going on) and keys
+3. The sound library starts up the SPU2 (waiting for its STATX to show the DMA mode) and keys
    every voice on once.
 4. About 360 million instructions in, the game starts its intro movie. The EE reads the
    MPEG-2 headers with the IPU's FDEC/VDEC, has it decode each macroblock with BDEC (into
@@ -197,30 +198,23 @@ The CPU tests hand-assemble a few instructions each and check the answers:
 - VIF and GIF: every VIFcode (UNPACK in every format with masks, modes and the cycle register,
   MPG, MSCAL/MSCNT with VIF1's double buffer, DIRECT), GIFtag parsing in all three formats, the
   GIF's paths taking turns (PATH3 masking, VIF1 waiting for the GIF, XGKICK waiting and wrapping).
-- CDVD: S commands answering a byte at a time (mechacon version, boot certify, the clock in BCD
-  with a new year rolling over, the settings EEPROM's words and config records), reads spinning
-  up then taking a sector's time each (ReadDvd's 2064-byte blocks with their header), the sticky
-  status, and sectors going into IOP RAM by DMA channel 3 with IRQ 2 at the end.
-- SPU2: STATX at power on and with DMA, the data port and DMA filling sound memory at TSA
-  (24 IOP clocks a word), interrupts by address (including one past the end of a transfer, the
-  output areas as they're written, and the reverb only while effects are on) and clearing them;
-  ADPCM decoding with every shift and filter worked by hand (shifts 13-15, filters 5-7,
-  saturation); the gaussian interpolation's weights; a voice playing through its blocks to an
-  end flag (ENDX, ENVX 0) or looping back to its loop start (which the flag sets, unless LSAX
-  was written after key on, but not within 4 samples of it); the pitch counter (topping out at
-  0x4000), pitch modulation from the voice before, the noise generator; the envelope's timings
-  against the rate tables in Sony's SPU2 manual, the slowest rates and frozen ones; volume
-  slides (direct, linear, exponential, negative phase) and VOLX/MVOLX; mixing through the
-  VMIX/MMIX switches into the output areas, MEMIN at BVOL, core 0 into core 1 at AVOL; one
-  reverb step worked by hand, the work area wrapping, the vIIR -0x8000 quirk, the 24 kHz
-  resampling filter's impulse response, the effect return at EVOL; AutoDMA filling the half of
-  the input buffer that isn't playing and waiting for a half to play out; the WAV header.
+- CDVD: S commands answering a byte at a time (mechacon version, the clock in BCD with a leap
+  day and a new year rolling over, config records written and read back), reads spinning up then
+  taking a sector's time each (ReadDvd's 2064-byte blocks with their header), the sticky status,
+  the disc type by size.
+- SPU2: ADPCM decoding by shift and filter (shifts 13-15, saturation, the history carried from
+  block to block); the gaussian interpolation's weights; the reverb resampling filter's gain; a
+  voice playing through its blocks to an end flag (ENDX, ENVX 0) or looping back to its loop
+  start (which the flag sets, unless LSAX was written after key on, but not within 4 samples of
+  it); the pitch counter topping out at 0x4000; envelope and volume slide steps (linear,
+  exponential, frozen); direct, negative and sliding volumes; the data port and DMA filling sound
+  memory at TSA with their timing and STATX; interrupts by address (including the pointer left
+  after a transfer); mixing through VMIX/MMIX into the output areas and out through core 1; the
+  sound data input at BVOL; AutoDMA filling the half of the input area that isn't playing; the
+  WAV header.
 - Memory cards: the card's commands (specs, terminator, setting the page, reading, writing,
-  erasing a block), the error-correcting code (known answers and every single-bit error giving
-  its own address), formatting byte for byte the way the BIOS does (checked against a card
-  OSDSYS's browser formatted), a formatted card's superblock, FAT and root directory, a save written to
-  the card's file and still there when it's loaded again, the SIO2 sending 0x81 commands to
-  the card beside the controller.
+  erasing a block), a card image saved and loaded again; SIO2 transfers waiting for their bytes,
+  DMA blocks, the controller in port 1 answering and an empty port 2.
 - GS: where each format puts a pixel (checked against the manual's own conversion tables for
   8- and 4-bit), writes only changing their own bits, sprites' and triangles' edges (two
   triangles sharing an edge draw every pixel exactly once), strips, fans and XYZ3, Gouraud
@@ -274,9 +268,9 @@ picture for the movie's green lines).
 | IOP INTC, timers | I_STAT/I_MASK/I_CTRL, 6 timers (3 x 16-bit, 3 x 32-bit) | Done (timer gates not yet) |
 | IOP DMA | 13 channels | Registers and interrupts; SIF0/SIF1/OTC/CDVD/SPU2 really move data, the rest finish at once |
 | SIF | SBUS registers + SIF0/SIF1 DMA between EE and IOP | Done (SIF2 not yet) |
-| SIO2 | Controllers and memory cards | Transfers run each SEND3 command against its port's device once SIO2in DMA has brought its bytes; RECV1 says whether it answered. A DualShock 2 in port 0 (digital, analog and pressure modes, config commands 0x40-0x4F); an 8 MB memory card in slot 1 (see below); no multitap yet |
-| Memory cards | 8 MB of flash, 528-byte pages | The card's commands (0x11-0x43, 0x81/0x82, the MagicGate ones answered without checking), kept as a raw image file in `~/.gs2/memcards/`; a new card is formatted the way a PS2 formats one (superblock, indirect FAT, FAT, root directory, error-correcting codes) |
-| CDVD | The disc drive and its "mechacon" | N commands with timing (spin-up, seeks, a sector at a time at 4x DVD / 24x CD speed), IRQ 2, IOP DMA channel 3; S commands (clock, settings EEPROM, model, boot certify); ISO disc images. No tray, no audio CDs, no MagicGate |
+| SIO2 | Controllers and memory cards | Transfers run each SEND3 command against its port's device once its bytes are there; RECV1 says whether anything answered. A DualShock 2 in port 0 (digital, analog and pressure modes, config commands 0x40-0x4F); an 8 MB memory card in slot 1 (see below); no multitap yet |
+| Memory cards | 8 MB of flash, 528-byte pages | The card's commands (0x11-0x43, 0x81/0x82), kept as a raw image file in `~/.gs2/memcards/`. Not there: MagicGate (the card's copy protection: undocumented, and the BIOS doesn't accept the card without it), formatting a new card |
+| CDVD | The disc drive and its "mechacon" | N commands with timing (spin-up, seeks, a sector at a time at 4x DVD / 24x CD speed), IRQ 2, IOP DMA channel 3; S commands (clock, config areas, mechacon version); ISO disc images. No tray, no audio CDs, no MagicGate |
 | SPU2 | Sound: two cores of 24 voices, 2 MB of sound memory, 48 kHz | Registers, sound memory, the data port, DMA (channels 4 and 7) with timing, AutoDMA, interrupts by address (IRQ 9), STATX; voices: ADPCM with loop flags and LSAX, 4-point gaussian interpolation, pitch and pitch modulation, noise, the ADSR envelope and volume slides; mixing (VMIX, MMIX, the sound data input at BVOL, core 0 into core 1 at AVOL, master volume) and the output areas in memory; the reverb (its work area, all its registers, at 24 kHz through the hardware's resampling filter, EVOL); the sound out (`--wav`). Not there: the S/PDIF bypass and core 1's 32-bit input (they only change the digital output) |
 | USB, DEV9 | ... | Stubs that look idle |
 | GS | Drawing: 4 MB of its own memory, two drawing contexts, the display circuits | Every memory format's layout (32/24/16/16S, 8/4-bit and their H/HL/HH forms, the Z formats), image transfers host to local and local to local, points/lines/triangles/strips/fans/sprites with the top-left rule, Gouraud shading, textures (all formats, CLUT with CSM1/CSM2/CSA, TEXA, wrap modes, bilinear), TFX, fog, alpha/destination-alpha/depth tests, blending, PABE, FBA, dithering, FBMSK/ZMSK, SCANMSK, SIGNAL/FINISH/LABEL and VSYNC interrupts, the picture from display circuit 1 or 2. Not yet: mipmapping, antialiasing, local-to-host transfers, the two circuits blended, HSYNC |
@@ -304,7 +298,7 @@ The parts still to build, in order:
 | ~~6c~~ | ~~IPU~~ | Done: GTA III's intro movie plays |
 | 7 | SIF RPC under load + CDVD streaming | Open-world games stream their worlds and music from the disc all the time |
 | ~~8~~ | ~~SPU2 + ADPCM streaming~~ | Done: the whole chip, and the sound out |
-| ~~10~~ | ~~Pads, then memory cards~~ | Done: a DualShock 2 and a memory card |
+| 10 | ~~Pads~~, then memory cards | A DualShock 2 is done; memory cards need MagicGate |
 | 11 | Cycle timing on both CPUs | Many games are sensitive to EE/IOP/VU timing |
 
 ## How it's made

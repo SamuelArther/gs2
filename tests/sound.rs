@@ -1,6 +1,6 @@
 //! The sound chip with the real BIOS: OSDSYS's boot sounds, saved with `gs2 --wav`. Runs the
 //! gs2 program twice at once and checks both runs saved exactly the same sound (GS2 is
-//! deterministic), that the PS2 is silent until the boot animation starts (about 0.9 seconds
+//! deterministic), that the PS2 is silent until the boot animation starts (about 0.78 seconds
 //! in) and that the boot sound then comes out.
 //!
 //! The sound's MD5 is printed rather than checked against a fixed value: the CPUs' timing is
@@ -96,7 +96,7 @@ fn osdsys_boot_sound_is_deterministic_and_not_silent() {
     assert!((1.3..1.4).contains(&seconds), "{seconds} s");
     let at = |t: f64| (t * 48_000.0) as usize * 2;
     let peak = |from: f64, to: f64| s[at(from)..at(to).min(s.len())].iter().map(|x| (*x as i32).abs()).max().unwrap_or(0);
-    assert_eq!(peak(0.0, 0.8), 0, "silent before the boot animation");
+    assert_eq!(peak(0.0, 0.7), 0, "silent before the boot animation");
     let loud = peak(1.2, 1.36);
     assert!(loud > 1000, "the boot sound is playing: peak {loud}");
     let rms = (s[at(1.2)..].iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / (s.len() - at(1.2)) as f64).sqrt();

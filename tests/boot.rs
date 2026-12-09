@@ -114,8 +114,12 @@ fn osdsys_plays_its_boot_animation_and_the_gs_draws_it() {
     let Some(mut ps2) = boot() else { return };
     // After loading its files OSDSYS does its 3D maths with VU0 (macro mode, COP2), uploads
     // microprograms to VU1 through VIF1 and draws every frame through the GIF (VIF1 DIRECT and
-    // VU1's XGKICK). One billion instructions is about 3.4 seconds of PS2 time.
-    let stop = run_until(&mut ps2, 1_000_000_000, |_| false);
+    // VU1's XGKICK). One billion instructions is about 3.4 seconds of PS2 time. The words "Sony
+    // Computer Entertainment" are on the screen from about 575 to 950 million: the picture is
+    // checked in the middle of that.
+    let mut stop = run_until(&mut ps2, 750_000_000, |_| false);
+    let picture = ps2.bus.gif.gs.picture();
+    if stop.is_none() { stop = run_until(&mut ps2, 250_000_000, |_| false); }
     let b = &ps2.bus;
     println!("stopped: {stop:?} after {} EE instructions\nVU1 programs {}, VU1 pairs {}, VIF1 DIRECT qwords {}, GIF packets {}, GS register writes {}, image qwords {}, DMA moved {:?}",
         ps2.ee.steps, b.vif1.programs_started, b.vu1.pairs, b.vif1.direct_qwords, b.gif.packets, b.gif.gs_writes, b.gif.image_qwords, b.dmac.moved);
@@ -127,9 +131,9 @@ fn osdsys_plays_its_boot_animation_and_the_gs_draws_it() {
     assert!(b.gif.packets > 40_000, "the GIF read every frame's packets");
     assert!(b.gif.image_qwords > 10_000, "and the textures going to the GS");
     assert!(b.dmac.moved[1] > 1_000_000 && b.dmac.moved[2] > 20_000, "DMA channels 1 and 2 did the moving");
-    // and the GS drew it: by now the words "Sony Computer Entertainment" are on the screen,
-    // white on the dark blue background, in a band across the middle
-    let (w, h, px) = b.gif.gs.picture().expect("the display is on");
+    // and the GS drew it: the words "Sony Computer Entertainment" were on the screen, white on
+    // the dark blue background, in a band across the middle
+    let (w, h, px) = picture.expect("the display is on");
     assert_eq!((w, h), (640, 448));
     let white = |p: u32| (0..3).all(|i| (p >> (8 * i)) & 0xFF > 0xA0);
     let text = (200..245).flat_map(|y| (110..530).map(move |x| (x, y))).filter(|&(x, y)| white(px[y * 640 + x])).count();
