@@ -288,8 +288,7 @@ emulated: GS2's IOP is always in PS2 mode.
 
 ## What's next
 
-GS2's first big goal is playing GTA III, Vice City and San Andreas (NTSC-U) properly, so this
-is in the order those three need things:
+The parts still to build, in order:
 
 | # | Part | Why |
 | --- | --- | --- |
@@ -301,10 +300,10 @@ is in the order those three need things:
 | ~~6~~ | ~~IOP reboot with the game's modules~~ | Done: GTA III's IOPRP image and modules |
 | ~~6b~~ | ~~SPU2 (registers, memory, DMA, IRQ)~~ | Done (the mixing and sound out come with item 8) |
 | ~~6c~~ | ~~IPU~~ | Done: GTA III's intro movie plays |
-| 7 | SIF RPC under load + CDVD streaming | The GTAs stream the city, cars and radio from the disc all the time |
+| 7 | SIF RPC under load + CDVD streaming | Open-world games stream their worlds and music from the disc all the time |
 | ~~8~~ | ~~SPU2 + ADPCM streaming~~ | Done: the whole chip, and the sound out |
 | ~~10~~ | ~~Pads, then memory cards~~ | Done: a DualShock 2 and a memory card |
-| 11 | Cycle timing on both CPUs | The GTAs are sensitive to EE/IOP/VU timing |
+| 11 | Cycle timing on both CPUs | Many games are sensitive to EE/IOP/VU timing |
 
 ## How it's made
 
