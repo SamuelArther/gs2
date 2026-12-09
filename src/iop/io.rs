@@ -85,6 +85,10 @@ pub struct IopIo {
     pub i_mask: u32,
     pub i_ctrl: u32,
     timers: [Timer; 6],
+    /// IOP clocks the timers haven't counted yet, and how many can go by before one of them
+    /// would reach its target or wrap around (they catch up then, or when they're looked at)
+    owed: u64,
+    horizon: u64,
     pub dma: Dma,
     /// channels that were just started and haven't been looked at yet (bit n = channel n)
     pub dma_kicked: u32,
@@ -189,6 +193,8 @@ impl IopIo {
             i_mask: 0,
             i_ctrl: 0,
             timers: [Timer::default(); 6],
+            owed: 0,
+            horizon: 0,
             dma: Dma {
                 // reset values from ps2tek: every channel priority 7, switched off
                 dpcr: 0x0777_7777,
@@ -460,6 +466,7 @@ impl IopIo {
     // Writing the mode sets the count back to 0 and turns bit 10 on.
 
     fn timer_read(&mut self, addr: u32) -> u32 {
+        self.timers_catch_up();
         let n = timer_number(addr).unwrap();
         let t = &mut self.timers[n];
         match addr & 0xF {
@@ -475,6 +482,7 @@ impl IopIo {
     }
 
     fn timer_write(&mut self, addr: u32, value: u32) {
+        self.timers_catch_up();
         let n = timer_number(addr).unwrap();
         let wide = n >= 3;
         let t = &mut self.timers[n];
@@ -492,6 +500,53 @@ impl IopIo {
                 if t.mode & (1 << 7) == 0 { t.mode |= 1 << 10; }
             }
             _ => {}
+        }
+        self.horizon = self.timers_next_event();
+    }
+
+    /// Count the clocks the timers are owed.
+    fn timers_catch_up(&mut self) {
+        if self.owed == 0 { return; }
+        let clocks = std::mem::take(&mut self.owed);
+        self.timers_advance(clocks);
+        self.horizon = self.timers_next_event();
+    }
+
+    /// How many clocks until the first time a timer reaches its target or wraps around (the
+    /// only counts that do anything besides adding 1).
+    fn timers_next_event(&self) -> u64 {
+        let mut h = 1 << 20;
+        for (n, t) in self.timers.iter().enumerate() {
+            let (num, den) = IopIo::clock_divider(n, t.mode);
+            let max: u64 = if n >= 3 { 0xFFFF_FFFF } else { 0xFFFF };
+            let (count, target) = (t.count as u64, t.target as u64);
+            // the count that does something is the d-th one from now
+            let wrap = max - count + 1;
+            let d = if target > count { (target - count).min(wrap) } else { wrap };
+            let need = d * den as u64 - t.partial as u64;
+            h = h.min(need.div_ceil(num as u64));
+        }
+        h
+    }
+
+    /// Let `clocks` clocks go by for the timers: from one target or wrap to the next, the
+    /// counts in between just add up, and the one that lands on it is counted as usual.
+    fn timers_advance(&mut self, mut clocks: u64) {
+        while clocks > 0 {
+            let step = clocks.min(self.timers_next_event());
+            for n in 0..6 {
+                let (num, den) = IopIo::clock_divider(n, self.timers[n].mode);
+                let t = &mut self.timers[n];
+                let p = t.partial as u64 + step * num as u64;
+                let ticks = p / den as u64;
+                t.partial = (p % den as u64) as u32;
+                if ticks > 0 {
+                    // (none of these reach the target or wrap: `step` stops at the first that would)
+                    t.count += (ticks - 1) as u32;
+                    self.timer_count(n);
+                }
+            }
+            clocks -= step;
         }
     }
 
@@ -511,19 +566,10 @@ impl IopIo {
 
     /// Let `clocks` IOP clock cycles pass: timers count, the TV picture moves along.
     pub fn tick(&mut self, clocks: u32) -> VideoEvents {
-        for n in 0..6 {
-            let (num, den) = IopIo::clock_divider(n, self.timers[n].mode);
-            let t = &mut self.timers[n];
-            t.partial += clocks * num;
-            // (no dividing unless a count is due: this runs every IOP clock)
-            if t.partial < den { continue; }
-            let ticks = if den == 1 { std::mem::take(&mut t.partial) } else {
-                let ticks = t.partial / den;
-                t.partial %= den;
-                ticks
-            };
-            for _ in 0..ticks { self.timer_count(n); }
-        }
+        // the timers catch up only when one of them would do more than add 1 (or is looked
+        // at): exactly the same counts, flags and interrupts, on the same clock
+        self.owed += clocks as u64;
+        if self.owed >= self.horizon { self.timers_catch_up(); }
 
         self.cdvd.tick(clocks as u64);
         if std::mem::take(&mut self.cdvd.irq) { self.raise(IRQ_CDVD); }
@@ -637,6 +683,57 @@ mod tests {
         io.i_stat = 0;
         io.tick(0x1_0000);
         assert_eq!(io.i_stat, 0, "one-shot: bit 10 went off after the first interrupt");
+    }
+
+    /// The timers as they were counted before they caught up lazily: every clock, one by one.
+    fn tick_timers_every_clock(io: &mut IopIo) {
+        for n in 0..6 {
+            let (num, den) = IopIo::clock_divider(n, io.timers[n].mode);
+            io.timers[n].partial += num;
+            while io.timers[n].partial >= den {
+                io.timers[n].partial -= den;
+                io.timer_count(n);
+            }
+        }
+    }
+
+    /// Catching up lazily gives the same counts, flags and interrupts on the same clock as
+    /// counting every clock, whatever the timers are set to, with the program writing and
+    /// reading them as they go.
+    #[test]
+    fn lazy_timers_match_counting_every_clock() {
+        let (mut eager, mut lazy) = (io(), io());
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
+        let base = |n: u32| if n < 3 { 0x1F80_1100 + n * 0x10 } else { 0x1F80_1480 + (n - 3) * 0x10 };
+        for clock in 0..600_000u32 {
+            if clock % 3_000 == 0 {
+                let n = (next() % 6) as u32;
+                let target = [2, 50, 700, 0xFFFF, 0, 0x1_0005][(next() % 6) as usize];
+                let count = [0, 1, 0xFFF0, 690][(next() % 4) as usize];
+                // a random clock source, divider, and interrupt/reset/repeat/toggle setting
+                let mode = (next() as u32) & 0x63F8;
+                for io in [&mut eager, &mut lazy] {
+                    io.write32(base(n) + 8, target);
+                    io.write32(base(n) + 4, mode);
+                    io.write32(base(n), count);
+                }
+            }
+            tick_timers_every_clock(&mut eager);
+            lazy.tick(1);
+            // (tick also moves the TV picture along: only the timers' interrupts are compared)
+            let timers = IRQ_TIMER.iter().fold(0, |m, i| m | 1 << i);
+            assert_eq!(eager.i_stat & timers, lazy.i_stat & timers, "I_STAT on clock {clock}");
+            if clock % 1_111 == 0 {
+                for n in 0..6 {
+                    for r in [0, 4, 8] {
+                        assert_eq!(eager.read32(base(n) + r), lazy.read32(base(n) + r), "timer {n} +{r} on clock {clock}");
+                    }
+                }
+                eager.i_stat = 0;
+                lazy.i_stat = 0;
+            }
+        }
     }
 
     #[test]
