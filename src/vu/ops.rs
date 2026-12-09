@@ -269,7 +269,10 @@ impl Vu {
                     if v > w { judge |= 1 << (2 * f); }
                     if v < -w { judge |= 2 << (2 * f); }
                 }
-                out.clip = Some(((self.clip << 6) | judge) & 0xFF_FFFF);
+                // (shifted onto the newest clip flag, even one still on its way down the
+                // pipeline: back-to-back CLIPs keep every answer, ps2autotests vu/upper/clip)
+                let newest = self.pending.iter().rev().find_map(|p| p.clip).unwrap_or(self.clip);
+                out.clip = Some(((newest << 6) | judge) & 0xFF_FFFF);
             }
             Upper::Nop => {}
         }
