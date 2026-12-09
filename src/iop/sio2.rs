@@ -6,8 +6,8 @@
 //! cards go in `memcards` (see `memcard.rs`).
 //! A transfer runs each command in SEND3 in turn: its bytes go from FIFOIN to the device on
 //! its port, and the device's answer goes into FIFOOUT. Where nothing answers, the bytes are
-//! all 0xFF (nothing drives the line) and RECV1 says "not connected". Transfers finish at
-//! once.
+//! all 0xFF (nothing drives the line); RECV1 says "not connected" when nothing answered at
+//! all. Transfers finish at once.
 //!
 //! Registers (ps2tek):
 //!
@@ -143,7 +143,10 @@ impl Sio2 {
     /// Run the commands in SEND3.
     fn transfer(&mut self) {
         self.transfers += 1;
-        let mut connected = true;
+        // RECV1 says whether anything answered: the pad driver polls both ports in one
+        // transfer, and a PS2 with one controller (in port 1) and nothing in port 2 works, so an
+        // empty port's command doesn't make the whole transfer "not connected"
+        let mut connected = false;
         for cmd in self.send3 {
             if cmd == 0 { break; }
             let port = (cmd & 1) as usize;
@@ -159,10 +162,12 @@ impl Sio2 {
                 _ => None,
             };
             match answer {
-                Some(a) => self.fifo_out.extend(a),
+                Some(a) => {
+                    connected = true;
+                    self.fifo_out.extend(a);
+                }
                 None => {
                     // nothing there: the line stays high
-                    connected = false;
                     self.fifo_out.extend(std::iter::repeat_n(0xFF, len as usize));
                 }
             }
@@ -232,5 +237,20 @@ mod tests {
         let out: Vec<u32> = (0..16).map(|_| s.read(0x1F80_8264)).collect();
         assert_eq!(&out[..8], &[0xFF, 0x41, 0x5A, 0xFF, 0xFF, 0, 0, 0]);
         assert_eq!(&out[8..13], &[0xFF; 5], "nothing in port 1");
+    }
+
+    #[test]
+    fn one_pad_answering_in_a_two_port_transfer_counts_as_connected() {
+        // OSDSYS's pad driver polls port 1 and port 2 in one transfer; with only port 1's pad
+        // there, it must still see it (or it never configures the pad)
+        let mut s = Sio2::default();
+        s.write(0x1F80_8200, (5 << 18) | (5 << 8));
+        s.write(0x1F80_8204, (5 << 18) | (5 << 8) | 1);
+        for _ in 0..2 { for b in [0x01, 0x42, 0, 0, 0] { s.write(0x1F80_8260, b); } }
+        s.write(0x1F80_8268, 1);
+        assert_eq!(s.read(0x1F80_826C), RECV1_CONNECTED);
+        let reply: Vec<u32> = (0..10).map(|_| s.read(0x1F80_8264)).collect();
+        assert_eq!(&reply[..3], [0xFF, 0x41, 0x5A]);
+        assert_eq!(&reply[5..], [0xFF; 5], "the empty port");
     }
 }
