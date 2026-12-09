@@ -272,8 +272,10 @@ impl Io {
             // bits 0-1 = how fast it counts: every bus clock, every 16, every 256, or once a line
             let per_tick = [1, 16, 256, BUS_CLOCKS_PER_LINE][(t.mode & 3) as usize];
             t.partial += bus;
-            let ticks = t.partial / per_tick;
-            t.partial %= per_tick;
+            // (most bus clocks don't finish a tick: no dividing for those)
+            if t.partial < per_tick { continue; }
+            let ticks = if per_tick == 1 { t.partial } else { t.partial / per_tick };
+            t.partial -= ticks * per_tick;
             for _ in 0..ticks.min(0x1_0000) {
                 t.count += 1;
                 if t.count == t.comp {

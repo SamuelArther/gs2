@@ -365,6 +365,10 @@ impl Bus {
         if maybe & (1 << 5) != 0 && self.sif.fifo0.len() < 4 { maybe &= !(1 << 5); }
         if maybe & (1 << 3) != 0 && self.ipu.out.is_empty() { maybe &= !(1 << 3); }
         if maybe & (1 << 7) != 0 && self.dmac.ch[7].chcr & DIR == 0 { maybe &= !(1 << 7); }
+        // and toIPU in the middle of a block while the IPU's FIFO is full (most of a movie)
+        if maybe & (1 << 4) != 0 && !self.ipu.wants_input() && self.dmac.ch[4].qwc != 0 && matches!(self.dmac.ch[4].phase, Phase::Data { .. }) {
+            maybe &= !(1 << 4);
+        }
         if maybe == 0 {
             self.dmac.current = None;
             return;
