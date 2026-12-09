@@ -1,0 +1,150 @@
+//! COP0, the "system control coprocessor": the CPU's own settings and status. It knows what
+//! kind of CPU this is (PRId), whether interrupts are allowed (Status), why the last exception
+//! happened (Cause) and where to go back to afterwards (EPC), and keeps a clock (Count).
+
+use super::{Ee, Stop, sext32};
+use crate::bus::Bus;
+
+pub const INDEX: usize = 0;
+pub const ENTRYLO0: usize = 2;
+pub const ENTRYLO1: usize = 3;
+pub const PAGEMASK: usize = 5;
+pub const BADVADDR: usize = 8;
+pub const COUNT: usize = 9;
+pub const ENTRYHI: usize = 10;
+pub const COMPARE: usize = 11;
+pub const STATUS: usize = 12;
+pub const CAUSE: usize = 13;
+pub const EPC: usize = 14;
+pub const PRID: usize = 15;
+pub const ERROREPC: usize = 30;
+
+/// Status bits
+pub const STATUS_IE: u32 = 1 << 0; // interrupts allowed (together with EIE)
+pub const STATUS_EXL: u32 = 1 << 1; // handling an exception right now
+pub const STATUS_ERL: u32 = 1 << 2; // handling a reset or error right now
+pub const STATUS_EIE: u32 = 1 << 16; // the R5900's master interrupt switch (EI/DI flip it)
+pub const STATUS_BEV: u32 = 1 << 22; // exception handlers are in the BIOS, not RAM
+
+/// What the R5900 in a PS2 says it is: implementation 0x2E (the R5900), revision 2.0.
+pub const R5900_PRID: u32 = 0x2E20;
+
+/// Cause bits for the three interrupt lines GS2 wires up
+const CAUSE_IP2: u32 = 1 << 10; // INTC
+const CAUSE_IP3: u32 = 1 << 11; // DMAC
+const CAUSE_IP7: u32 = 1 << 15; // Count reached Compare
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct TlbEntry {
+    pub pagemask: u32,
+    pub entryhi: u32,
+    pub entrylo0: u32,
+    pub entrylo1: u32,
+}
+
+pub struct Cop0 {
+    pub regs: [u32; 32],
+    /// The 48 TLB entries. The BIOS fills these in; GS2 doesn't use them for addresses yet.
+    pub tlb: [TlbEntry; 48],
+}
+
+impl Default for Cop0 {
+    fn default() -> Self { Cop0::new() }
+}
+
+impl Cop0 {
+    pub fn new() -> Cop0 {
+        let mut regs = [0; 32];
+        // at power on: exception handlers in the BIOS, and "handling a reset"
+        regs[STATUS] = STATUS_BEV | STATUS_ERL;
+        regs[PRID] = R5900_PRID;
+        regs[1] = 47; // Random starts at the top entry
+        Cop0 { regs, tlb: [TlbEntry::default(); 48] }
+    }
+
+    /// One instruction's worth of time passed.
+    pub fn tick(&mut self) {
+        self.regs[COUNT] = self.regs[COUNT].wrapping_add(1);
+        if self.regs[COUNT] == self.regs[COMPARE] { self.regs[CAUSE] |= CAUSE_IP7; }
+    }
+
+    pub fn set_interrupt_lines(&mut self, int0: bool, int1: bool) {
+        let c = &mut self.regs[CAUSE];
+        *c = (*c & !(CAUSE_IP2 | CAUSE_IP3)) | if int0 { CAUSE_IP2 } else { 0 } | if int1 { CAUSE_IP3 } else { 0 };
+    }
+
+    /// Is there an interrupt that's switched on and allowed to happen right now?
+    pub fn interrupt_pending(&self) -> bool {
+        let s = self.regs[STATUS];
+        let allowed = s & STATUS_IE != 0 && s & STATUS_EIE != 0 && s & (STATUS_EXL | STATUS_ERL) == 0;
+        // Cause bits 8-15 say which lines are asking, Status bits 8-15 which ones may
+        allowed && (self.regs[CAUSE] & s & 0xFF00) != 0
+    }
+
+    fn write(&mut self, r: usize, v: u32) {
+        match r {
+            PRID => {} // can't be changed
+            // in Cause only the two "software interrupt" bits can be written
+            CAUSE => self.regs[CAUSE] = (self.regs[CAUSE] & !0x300) | (v & 0x300),
+            // setting Compare also clears the timer interrupt
+            COMPARE => { self.regs[COMPARE] = v; self.regs[CAUSE] &= !CAUSE_IP7; }
+            _ => self.regs[r] = v,
+        }
+    }
+}
+
+impl Ee {
+    pub(super) fn cop0_op(&mut self, i: u32, _bus: &mut Bus) -> Result<(), Stop> {
+        let rt = ((i >> 16) & 31) as usize;
+        let rd = ((i >> 11) & 31) as usize;
+        match (i >> 21) & 31 {
+            // MFC0 / MTC0: copy a COP0 register to/from a normal register
+            0x00 => self.set(rt, sext32(self.cop0.regs[rd])),
+            0x04 => self.cop0.write(rd, self.r(rt) as u32),
+            0x10 => match i & 63 {
+                // TLBR: read TLB entry number Index into the EntryHi/Lo registers
+                0x01 => {
+                    let e = self.cop0.tlb[(self.cop0.regs[INDEX] & 63) as usize % 48];
+                    let r = &mut self.cop0.regs;
+                    r[PAGEMASK] = e.pagemask;
+                    r[ENTRYHI] = e.entryhi;
+                    r[ENTRYLO0] = e.entrylo0;
+                    r[ENTRYLO1] = e.entrylo1;
+                }
+                // TLBWI: write them into TLB entry number Index
+                0x02 => {
+                    let r = &self.cop0.regs;
+                    let e = TlbEntry { pagemask: r[PAGEMASK], entryhi: r[ENTRYHI], entrylo0: r[ENTRYLO0], entrylo1: r[ENTRYLO1] };
+                    self.cop0.tlb[(r[INDEX] & 63) as usize % 48] = e;
+                }
+                // TLBP: find which entry (if any) matches EntryHi
+                0x08 => {
+                    let hi = self.cop0.regs[ENTRYHI];
+                    let found = self.cop0.tlb.iter().position(|e| {
+                        let mask = !(e.pagemask | 0x1FFF);
+                        (e.entryhi & mask) == (hi & mask)
+                            && ((e.entrylo0 & e.entrylo1 & 1) != 0 || (e.entryhi & 0xFF) == (hi & 0xFF))
+                    });
+                    self.cop0.regs[INDEX] = match found { Some(n) => n as u32, None => 1 << 31 };
+                }
+                // ERET: return from an exception (no delay slot)
+                0x18 => {
+                    let s = self.cop0.regs[STATUS];
+                    if s & STATUS_ERL != 0 {
+                        self.set_pc(self.cop0.regs[ERROREPC]);
+                        self.cop0.regs[STATUS] = s & !STATUS_ERL;
+                    } else {
+                        self.set_pc(self.cop0.regs[EPC]);
+                        self.cop0.regs[STATUS] = s & !STATUS_EXL;
+                    }
+                }
+                // EI / DI: switch interrupts on / off
+                0x38 => self.cop0.regs[STATUS] |= STATUS_EIE,
+                0x39 => self.cop0.regs[STATUS] &= !STATUS_EIE,
+                f => return self.unknown(i, format!("COP0 function {f:#04x}")),
+            },
+            f => return self.unknown(i, format!("COP0 {f:#04x}")),
+        }
+        Ok(())
+    }
+}

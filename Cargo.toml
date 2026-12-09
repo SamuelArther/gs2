@@ -1,0 +1,16 @@
+[package]
+name = "gs2"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = 1
+
+# the BIOS boot test runs tens of millions of instructions: build tests with optimisations
+[profile.test]
+opt-level = 3

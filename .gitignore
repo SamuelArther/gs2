@@ -1,0 +1,5 @@
+/target*
+/tests/roms/
+*.bin
+*.iso
+*.chd
