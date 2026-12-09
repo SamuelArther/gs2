@@ -24,6 +24,8 @@ use std::fmt;
 pub enum Stop {
     /// An instruction GS2 doesn't know how to run yet.
     Unknown { pc: u32, op: u32, what: String },
+    /// The IOP (the PS2's second CPU) hit an instruction it can't run.
+    Iop { pc: u32, op: u32, what: String },
 }
 
 impl fmt::Display for Stop {
@@ -31,6 +33,9 @@ impl fmt::Display for Stop {
         match self {
             Stop::Unknown { pc, op, what } => {
                 write!(f, "unknown instruction {op:#010x} ({what}) at {pc:#010x}")
+            }
+            Stop::Iop { pc, op, what } => {
+                write!(f, "the IOP hit an unknown instruction {op:#010x} ({what}) at {pc:#010x}")
             }
         }
     }

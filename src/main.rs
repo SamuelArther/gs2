@@ -4,16 +4,18 @@ use gs2::io::reg_name;
 use gs2::ps2::{Outcome, Ps2};
 use std::collections::BTreeSet;
 
-const USAGE: &str = "usage: gs2 [--bios FILE] [--steps N] [--trace]
+const USAGE: &str = "usage: gs2 [--bios FILE] [--steps N] [--trace] [--trace-iop]
 
   --bios FILE   the PS2 BIOS to run (default: the 4 MB file in ~/.gs2/bios/)
   --steps N     how many instructions to run (default 50,000,000)
-  --trace       print every instruction as it runs (use a small --steps!)";
+  --trace       print every EE instruction as it runs (use a small --steps!)
+  --trace-iop   print every IOP instruction as it runs";
 
 fn main() {
     let mut bios_choice = None;
     let mut steps: u64 = 50_000_000;
     let mut trace = false;
+    let mut trace_iop = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -23,6 +25,7 @@ fn main() {
                 steps = n.parse().unwrap_or_else(|_| fail("--steps needs a number"));
             }
             "--trace" => trace = true,
+            "--trace-iop" => trace_iop = true,
             "-h" | "--help" => { println!("{USAGE}"); return; }
             other => fail(&format!("I don't know \"{other}\"\n\n{USAGE}")),
         }
@@ -35,15 +38,18 @@ fn main() {
 
     let mut ps2 = Ps2::new(bios.rom);
     ps2.trace = trace;
+    ps2.trace_iop = trace_iop;
     let started = std::time::Instant::now();
     // run everything but the last 2000 instructions, then watch those closely
     // to see where the BIOS is spending its time
     let watch = steps.min(2000);
     let mut outcome = ps2.run(steps - watch);
     let mut recent = BTreeSet::new();
+    let mut recent_iop = BTreeSet::new();
     if outcome == Outcome::Finished {
         for _ in 0..watch {
             recent.insert(ps2.ee.pc);
+            recent_iop.insert(ps2.iop.pc);
             if let Err(stop) = ps2.step() { outcome = Outcome::Stopped(stop); break; }
         }
     }
@@ -58,6 +64,26 @@ fn main() {
     if outcome == Outcome::Finished && !recent.is_empty() {
         let (lo, hi) = (recent.first().unwrap(), recent.last().unwrap());
         println!("[gs2] the last {watch} instructions were all between {lo:#010x} and {hi:#010x} ({} different addresses)", recent.len());
+    }
+    println!("[gs2] IOP: PC = {:#010x}, {} instructions", ps2.iop.pc, ps2.iop.steps);
+    if outcome == Outcome::Finished && !recent_iop.is_empty() {
+        let (lo, hi) = (recent_iop.first().unwrap(), recent_iop.last().unwrap());
+        println!("[gs2] meanwhile the IOP was between {lo:#010x} and {hi:#010x} ({} different addresses)", recent_iop.len());
+    }
+    let sif = &ps2.bus.sif;
+    println!("[gs2] SIF: MSFLG={:#x} SMFLG={:#x} MSCOM={:#x} SMCOM={:#x}, {} words EE->IOP, {} words IOP->EE",
+        sif.msflg, sif.smflg, sif.mscom, sif.smcom, sif.words_to_iop, sif.words_to_ee);
+    let d = &ps2.bus.iop_io.dma;
+    println!("[gs2] SIF DMA: EE ch5 CHCR={:#x} ch6 CHCR={:#x} TADR={:#x}, IOP ch9 CHCR={:#x} ch10 CHCR={:#x}, FIFOs {} / {} words waiting",
+        sif.ee5.chcr, sif.ee6.chcr, sif.ee6.tadr, d.chcr[9], d.chcr[10], sif.fifo0.len(), sif.fifo1.len());
+    println!("[gs2] IOP DMA: DPCR={:#x} DPCR2={:#x} DICR={:#x} DICR2={:#x} DMACEN={:#x} DMACINTEN={:#x}, I_STAT={:#x} I_MASK={:#x} I_CTRL={}, SR={:#x}",
+        d.dpcr, d.dpcr2, d.dicr, d.dicr2, d.dmacen, d.dmacinten, ps2.bus.iop_io.i_stat, ps2.bus.iop_io.i_mask, ps2.bus.iop_io.i_ctrl, ps2.iop.sr);
+    if !sif.flag_log.is_empty() {
+        println!("[gs2] the EE/IOP handshake (first {} changes to the SBUS registers):", sif.flag_log.len().min(12));
+        for (ee, reg, v) in sif.flag_log.iter().take(12) {
+            let name = gs2::io::reg_name(0x1000_F200 | (reg & 0xFF)).unwrap_or_default();
+            println!("         {} wrote {name}, now {v:#x}", if *ee { "EE " } else { "IOP" });
+        }
     }
     let describe = |a: &gs2::io::Access| {
         let name = reg_name(a.addr).map(|n| format!(" ({n})")).unwrap_or_default();
@@ -74,8 +100,25 @@ fn main() {
             println!("         {addr:#010x}{name}: {n} times");
         }
     }
+    let iop_describe = |a: &gs2::iop::io::Access| {
+        let name = gs2::iop::io::reg_name(a.addr).map(|n| format!(" ({n})")).unwrap_or_default();
+        format!("{} {:#010x}{name} = {:#010x}", if a.write { "write" } else { "read " }, a.addr, a.value)
+    };
+    if let Some(a) = &ps2.bus.iop_io.last { println!("[gs2] the IOP's last I/O register: {}", iop_describe(a)); }
+    let mut busiest: Vec<_> = ps2.bus.iop_io.touches.iter().collect();
+    busiest.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    if !busiest.is_empty() {
+        println!("[gs2] the IOP's most-touched stub registers:");
+        for (addr, n) in busiest.iter().take(8) {
+            let name = gs2::iop::io::reg_name(**addr).map(|n| format!(" ({n})")).unwrap_or_default();
+            println!("         {addr:#010x}{name}: {n} times");
+        }
+    }
     if !ps2.bus.io.console.is_empty() {
-        println!("[gs2] the BIOS printed:\n{}", ps2.bus.io.console);
+        println!("[gs2] the EE printed:\n{}", ps2.bus.io.console);
+    }
+    if !ps2.bus.iop_io.console.is_empty() {
+        println!("[gs2] the IOP printed:\n{}", ps2.bus.iop_io.console);
     }
     if matches!(outcome, Outcome::Stopped(_)) { std::process::exit(1); }
 }

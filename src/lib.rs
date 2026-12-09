@@ -3,4 +3,6 @@ pub mod bios;
 pub mod bus;
 pub mod ee;
 pub mod io;
+pub mod iop;
 pub mod ps2;
+pub mod sif;

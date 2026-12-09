@@ -13,14 +13,20 @@
 //! | 0x1FC0_0000 | BIOS ROM, 4 MB |
 //!
 //! Plus the scratchpad: 16 KB of super fast RAM inside the EE, at virtual 0x7000_0000.
+//!
+//! The IOP (the PS2's second CPU) has its own, different, memory map, further down (`iop_read32`
+//! and friends). Both CPUs share the BIOS ROM, the IOP's RAM and the SIF.
 
-use crate::io::Io;
+use crate::io::{Access, Io};
+use crate::iop::io::IopIo;
+use crate::sif::Sif;
 
 pub const RAM_SIZE: usize = 32 * 1024 * 1024;
 pub const BIOS_SIZE: usize = 4 * 1024 * 1024;
 pub const SCRATCH_SIZE: usize = 16 * 1024;
 pub const IOP_RAM_SIZE: usize = 2 * 1024 * 1024;
 pub const VU_MEM_SIZE: usize = 64 * 1024;
+pub const IOP_SCRATCH_SIZE: usize = 1024;
 
 /// Where a virtual address really points.
 enum Target {
@@ -40,6 +46,12 @@ pub struct Bus {
     pub iop_ram: Vec<u8>,
     pub vu_mem: Vec<u8>,
     pub io: Io,
+    /// the IOP's 1 KB scratchpad (it's really a piece of its data cache)
+    pub iop_scratch: Vec<u8>,
+    /// the IOP's hardware registers
+    pub iop_io: IopIo,
+    /// the registers and FIFOs the two CPUs talk through
+    pub sif: Sif,
 }
 
 impl Bus {
@@ -53,6 +65,9 @@ impl Bus {
             iop_ram: vec![0; IOP_RAM_SIZE],
             vu_mem: vec![0; VU_MEM_SIZE],
             io: Io::new(),
+            iop_scratch: vec![0; IOP_SCRATCH_SIZE],
+            iop_io: IopIo::new(),
+            sif: Sif::new(),
         }
     }
 
@@ -99,9 +114,9 @@ impl Bus {
                 // registers are 32 bits wide: wider reads are several 32-bit reads in a row,
                 // narrower ones take their bytes out of the 32-bit register they're in
                 if N >= 4 {
-                    (0..N / 4).fold(0u128, |v, i| v | (self.io.read32(p + 4 * i as u32) as u128) << (32 * i))
+                    (0..N / 4).fold(0u128, |v, i| v | (self.ee_reg_read(p + 4 * i as u32) as u128) << (32 * i))
                 } else {
-                    let word = self.io.read32(p & !3);
+                    let word = self.ee_reg_read(p & !3);
                     ((word >> (8 * (p & 3))) as u128) & ((1u128 << (8 * N)) - 1)
                 }
             }
@@ -119,12 +134,37 @@ impl Bus {
             Target::Io(p) => {
                 if N >= 4 {
                     for i in 0..N / 4 {
-                        self.io.write32(p + 4 * i as u32, (value >> (32 * i)) as u32);
+                        self.ee_reg_write(p + 4 * i as u32, (value >> (32 * i)) as u32);
                     }
+                } else if Sif::ee_owns(p) {
+                    let shift = 8 * (p & 3);
+                    let mask = if N == 1 { 0xFF } else { 0xFFFF } << shift;
+                    let old = self.sif.ee_read(p & !3);
+                    self.ee_reg_write(p & !3, (old & !mask) | ((value as u32) << shift) & mask);
                 } else {
                     self.io.write_narrow(p, value as u32, N as u32);
                 }
             }
+        }
+    }
+
+    /// An EE hardware register: the SIF's go to the SIF, the rest to `io.rs`.
+    fn ee_reg_read(&mut self, p: u32) -> u32 {
+        if Sif::ee_owns(p) {
+            let value = self.sif.ee_read(p);
+            self.io.last = Some(Access { write: false, addr: p, value });
+            value
+        } else {
+            self.io.read32(p)
+        }
+    }
+
+    fn ee_reg_write(&mut self, p: u32, value: u32) {
+        if Sif::ee_owns(p) {
+            self.io.last = Some(Access { write: true, addr: p, value });
+            self.sif.ee_write(p, value);
+        } else {
+            self.io.write32(p, value);
         }
     }
 
@@ -138,6 +178,151 @@ impl Bus {
     pub fn write32(&mut self, a: u32, v: u32) { self.write::<4>(a, v as u128) }
     pub fn write64(&mut self, a: u32, v: u64) { self.write::<8>(a, v as u128) }
     pub fn write128(&mut self, a: u32, v: u128) { self.write::<16>(a, v) }
+}
+
+// ---- the IOP's memory map -----------------------------------------------------------------
+//
+// The IOP has no TLB: KUSEG (0x0000_0000), KSEG0 (0x8000_0000) and KSEG1 (0xA000_0000) are all
+// windows onto the same physical addresses, and KSEG2 (0xC000_0000 up) holds only the cache
+// control register at 0xFFFE_0130.
+//
+// | Physical address | What lives there |
+// | --- | --- |
+// | 0x0000_0000 | IOP RAM, 2 MB, repeated 4 times up to 8 MB |
+// | 0x1D00_0000 | SIF registers (see `sif.rs`) |
+// | 0x1F80_0000 | Scratchpad, 1 KB |
+// | 0x1F80_1000 | Hardware registers (see `iop/io.rs`), plus CDVD at 0x1F40_2000, SPU2 at 0x1F90_0000 |
+// | 0x1FC0_0000 | BIOS ROM, 4 MB (the same ROM the EE boots from) |
+
+enum IopTarget {
+    Ram(usize),
+    Scratch(usize),
+    Bios(usize),
+    Sif(u32),
+    Io(u32),
+}
+
+impl Bus {
+    fn iop_target(vaddr: u32) -> IopTarget {
+        let phys = if vaddr >= 0xC000_0000 { vaddr } else { vaddr & 0x1FFF_FFFF };
+        match phys {
+            0x0000_0000..=0x007F_FFFF => IopTarget::Ram(phys as usize & (IOP_RAM_SIZE - 1)),
+            0x1D00_0000..=0x1D00_00FF => IopTarget::Sif(phys),
+            0x1F80_0000..=0x1F80_03FF => IopTarget::Scratch(phys as usize & (IOP_SCRATCH_SIZE - 1)),
+            0x1FC0_0000..=0x1FFF_FFFF => IopTarget::Bios((phys - 0x1FC0_0000) as usize),
+            _ => IopTarget::Io(phys),
+        }
+    }
+
+    fn iop_read<const N: usize>(&mut self, vaddr: u32) -> u32 {
+        let mem = |m: &[u8], at: usize| {
+            let mut b = [0u8; 4];
+            b[..N].copy_from_slice(&m[at..at + N]);
+            u32::from_le_bytes(b)
+        };
+        match Bus::iop_target(vaddr) {
+            IopTarget::Ram(a) => mem(&self.iop_ram, a),
+            IopTarget::Scratch(a) => mem(&self.iop_scratch, a),
+            IopTarget::Bios(a) => mem(&self.bios, a),
+            IopTarget::Sif(p) => {
+                let v = self.sif.iop_read(p & !3) >> (8 * (p & 3));
+                self.iop_io.last = Some(crate::iop::io::Access { write: false, addr: p, value: v });
+                v
+            }
+            IopTarget::Io(p) => self.iop_io.read(p, N as u32),
+        }
+    }
+
+    fn iop_write<const N: usize>(&mut self, vaddr: u32, value: u32) {
+        let bytes = value.to_le_bytes();
+        match Bus::iop_target(vaddr) {
+            IopTarget::Ram(a) => self.iop_ram[a..a + N].copy_from_slice(&bytes[..N]),
+            IopTarget::Scratch(a) => self.iop_scratch[a..a + N].copy_from_slice(&bytes[..N]),
+            IopTarget::Bios(_) => {}
+            IopTarget::Sif(p) => {
+                self.iop_io.last = Some(crate::iop::io::Access { write: true, addr: p, value });
+                self.sif.iop_write(p & !3, value << (8 * (p & 3)));
+            }
+            IopTarget::Io(p) => {
+                self.iop_io.write(p, value, N as u32);
+                if self.iop_io.dma_kicked != 0 { self.iop_dma_started(); }
+                if std::mem::take(&mut self.iop_io.sio2_out_ready) { self.sio2_out_dma(); }
+            }
+        }
+    }
+
+    pub fn iop_read8(&mut self, a: u32) -> u8 { self.iop_read::<1>(a) as u8 }
+    pub fn iop_read16(&mut self, a: u32) -> u16 { self.iop_read::<2>(a) as u16 }
+    pub fn iop_read32(&mut self, a: u32) -> u32 { self.iop_read::<4>(a) }
+    pub fn iop_write8(&mut self, a: u32, v: u8) { self.iop_write::<1>(a, v as u32) }
+    pub fn iop_write16(&mut self, a: u32, v: u16) { self.iop_write::<2>(a, v as u32) }
+    pub fn iop_write32(&mut self, a: u32, v: u32) { self.iop_write::<4>(a, v) }
+
+    /// An IOP DMA channel was just started.
+    ///
+    /// SIF0/SIF1 (9 and 10) run in `sif.rs`, a bit at a time, as both sides are ready.
+    /// OTC (6) is simple enough to do right here: it fills RAM with an empty linked list
+    /// (each word points at the one before it; the last one says 0xFFFFFF, "end").
+    /// SIO2in (11) hands its bytes to SIO2 straight away; SIO2out (12) waits for the SIO2
+    /// transfer to finish (see `sio2_out_dma`).
+    /// The rest belong to devices GS2 doesn't have yet (CDVD, SPU2, DEV9, ...): they
+    /// finish at once without moving anything, and say so in the log.
+    fn iop_dma_started(&mut self) {
+        let kicked = std::mem::take(&mut self.iop_io.dma_kicked);
+        for ch in 0..13 {
+            if kicked & (1 << ch) == 0 { continue; }
+            match ch {
+                9 | 10 => self.sif.reset_iop_channel(ch),
+                11 => {
+                    for a in self.iop_dma_block_addresses(11) {
+                        let w = u32::from_le_bytes(self.iop_ram[a..a + 4].try_into().unwrap());
+                        self.iop_io.sio2.fifo_in.extend(w.to_le_bytes());
+                    }
+                    self.iop_io.dma_done(11);
+                }
+                12 => {}
+                6 => {
+                    let d = &self.iop_io.dma;
+                    let mut addr = d.madr[6];
+                    let count = match d.bcr[6] & 0xFFFF { 0 => 0x1_0000, n => n };
+                    for i in 0..count {
+                        let v = if i == count - 1 { 0x00FF_FFFF } else { addr.wrapping_sub(4) & 0x00FF_FFFF };
+                        let a = addr as usize & (IOP_RAM_SIZE - 1) & !3;
+                        self.iop_ram[a..a + 4].copy_from_slice(&v.to_le_bytes());
+                        addr = addr.wrapping_sub(4);
+                    }
+                    self.iop_io.dma_done(6);
+                }
+                _ => {
+                    self.iop_io.note_dropped_dma(ch);
+                    self.iop_io.dma_done(ch);
+                }
+            }
+        }
+    }
+}
+
+impl Bus {
+    /// The RAM offsets of every word an IOP DMA channel in block mode will move
+    /// (BCR: bits 0-15 = words per block, bits 16-31 = how many blocks).
+    fn iop_dma_block_addresses(&self, ch: usize) -> Vec<usize> {
+        let d = &self.iop_io.dma;
+        let size = d.bcr[ch] & 0xFFFF;
+        let blocks = (d.bcr[ch] >> 16).max(1);
+        let start = d.madr[ch];
+        (0..size * blocks).map(|i| (start.wrapping_add(4 * i) as usize) & (IOP_RAM_SIZE - 1) & !3).collect()
+    }
+
+    /// An SIO2 transfer finished: if SIO2out (DMA channel 12) is waiting, give it the answer.
+    fn sio2_out_dma(&mut self) {
+        if self.iop_io.dma.chcr[12] & crate::iop::io::CHCR_START == 0 { return; }
+        for a in self.iop_dma_block_addresses(12) {
+            if self.iop_io.sio2.fifo_out.is_empty() { break; }
+            let bytes: Vec<u8> = (0..4).map(|_| self.iop_io.sio2.fifo_out.pop_front().unwrap_or(0xFF)).collect();
+            self.iop_ram[a..a + 4].copy_from_slice(&bytes);
+        }
+        self.iop_io.dma_done(12);
+    }
 }
 
 #[cfg(test)]
