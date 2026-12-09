@@ -160,6 +160,9 @@ impl Io {
     /// D_CTRL bit 0: the DMA controller is switched on.
     pub fn dmac_on(&self) -> bool { self.stub.get(&0x1000_E000).copied().unwrap_or(0) & 1 != 0 }
 
+    /// D_ENABLE bit 16: every DMA channel is held for now.
+    pub fn dmac_held(&self) -> bool { self.dmac_enable & 0x1_0000 != 0 }
+
     /// Interrupt line 0 into the CPU: "the interrupt controller wants attention".
     pub fn int0(&self) -> bool { self.intc_stat & self.intc_mask != 0 }
 

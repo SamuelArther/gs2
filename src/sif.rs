@@ -83,7 +83,7 @@ fn padded(words: u32) -> (u32, u32) {
     (words + pad, pad)
 }
 
-/// One EE DMA channel's registers (channels 5 and 6).
+/// One EE DMA channel's registers (channels 5 and 6 here; 0-2 in `dmac.rs`).
 #[derive(Default, Clone, Copy, Debug)]
 pub struct EeChannel {
     pub chcr: u32,
@@ -198,7 +198,7 @@ impl Sif {
     }
 }
 
-fn ee_chan_read(c: &EeChannel, addr: u32) -> u32 {
+pub(crate) fn ee_chan_read(c: &EeChannel, addr: u32) -> u32 {
     match addr & 0xFF {
         0x00 => c.chcr,
         0x10 => c.madr,
@@ -212,7 +212,7 @@ fn ee_chan_read(c: &EeChannel, addr: u32) -> u32 {
 }
 
 /// Write an EE channel register. Says whether that started the channel.
-fn ee_chan_write(c: &mut EeChannel, addr: u32, value: u32) -> bool {
+pub(crate) fn ee_chan_write(c: &mut EeChannel, addr: u32, value: u32) -> bool {
     match addr & 0xFF {
         0x00 => {
             let started = value & EE_STR != 0 && c.chcr & EE_STR == 0;
@@ -233,7 +233,7 @@ fn ee_chan_write(c: &mut EeChannel, addr: u32, value: u32) -> bool {
 // ---- moving the data ------------------------------------------------------------------------
 
 impl Bus {
-    fn ee_mem_read32(&self, addr: u32, spr: bool) -> u32 {
+    pub(crate) fn ee_mem_read32(&self, addr: u32, spr: bool) -> u32 {
         let m: &[u8] = if spr { &self.scratch } else { &self.ram };
         let a = (addr as usize) & (m.len() - 1) & !3;
         u32::from_le_bytes(m[a..a + 4].try_into().unwrap())

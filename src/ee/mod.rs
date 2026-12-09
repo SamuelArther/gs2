@@ -10,6 +10,7 @@
 //! the jump actually happens.
 
 mod cop0;
+mod cop2;
 mod fpu;
 mod mmi;
 #[cfg(test)]
@@ -26,6 +27,9 @@ pub enum Stop {
     Unknown { pc: u32, op: u32, what: String },
     /// The IOP (the PS2's second CPU) hit an instruction it can't run.
     Iop { pc: u32, op: u32, what: String },
+    /// A vector unit's micro program hit an instruction GS2 can't run (`op` is the whole
+    /// 64-bit pair, upper half on top).
+    Vu { unit: u8, pc: u32, op: u64, what: String },
 }
 
 impl fmt::Display for Stop {
@@ -36,6 +40,9 @@ impl fmt::Display for Stop {
             }
             Stop::Iop { pc, op, what } => {
                 write!(f, "the IOP hit an unknown instruction {op:#010x} ({what}) at {pc:#010x}")
+            }
+            Stop::Vu { unit, pc, op, what } => {
+                write!(f, "VU{unit} hit an unknown instruction pair {op:#018x} ({what}) at {pc:#06x}")
             }
         }
     }
@@ -76,10 +83,8 @@ pub struct Ee {
     pub fpr: [u32; 32],
     pub fcr31: u32,
     pub fpu_acc: u32,
-    /// VU0's registers, which the EE can reach as "COP2": 32 vector registers (4 floats each)
-    /// and 32 integer/control registers. Only moving numbers in and out for now.
-    pub vf: [u128; 32],
-    pub vi: [u32; 32],
+    /// The instruction that just ran has to wait (for VU0): run it again next cycle.
+    wait: bool,
     /// How many instructions have run.
     pub steps: u64,
 }
@@ -108,9 +113,7 @@ impl Ee {
             fpr: [0; 32],
             fcr31: 0,
             fpu_acc: 0,
-            // vf0 is always (0, 0, 0, 1.0)
-            vf: std::array::from_fn(|n| if n == 0 { VF0 } else { 0 }),
-            vi: [0; 32],
+            wait: false,
             steps: 0,
         }
     }
@@ -180,8 +183,9 @@ impl Ee {
         self.pc = self.next_pc;
         self.next_pc = self.pc.wrapping_add(4);
         let result = self.execute(op, bus);
-        if result.is_err() {
+        if result.is_err() || std::mem::take(&mut self.wait) {
             // put things back so the CPU is sitting *on* the instruction it couldn't run
+            // (or has to wait to run)
             (self.pc, self.next_pc, self.branched) = (pc, next, delay);
         }
         result
@@ -452,8 +456,8 @@ impl Ee {
             0x31 => self.fpr[rt] = bus.read32(addr),
             0x39 => bus.write32(addr, self.fpr[rt]),
             // LQC2 / SQC2: 128 bits straight into / out of a VU0 vector register
-            0x36 => { let v = bus.read128(addr & !15); if rt != 0 { self.vf[rt] = v } }
-            0x3E => bus.write128(addr & !15, self.vf[rt]),
+            0x36 => { let v = bus.read128(addr & !15); bus.vu0.set_vf128(rt, v) }
+            0x3E => { let v = bus.vu0.vf128(rt); bus.write128(addr & !15, v) }
 
             // The "unaligned" loads and stores. A value that isn't lined up is read with two
             // instructions: LWL fetches the left (high) part, LWR the right (low) part.
@@ -506,112 +510,6 @@ impl Ee {
                 bus.write64(addr & !7, v);
             }
             _ => unreachable!(),
-        }
-        Ok(())
-    }
-}
-
-/// vf0's value: x = y = z = 0.0, w = 1.0
-const VF0: u128 = 0x3F80_0000 << 96;
-
-impl Ee {
-    /// COP2 is VU0 (one of the PS2's two vector units). GS2 can move numbers in and out of its
-    /// registers, but VU0 can't run anything yet.
-    fn cop2_op(&mut self, i: u32, bus: &mut Bus) -> Result<(), Stop> {
-        let rt = ((i >> 16) & 31) as usize;
-        let rd = ((i >> 11) & 31) as usize;
-        // (bit 0 of these says "wait for VU0 to finish first"; VU0 is always finished in GS2)
-        match (i >> 21) & 31 {
-            0x01 => self.set128(rt, self.vf[rd]),            // QMFC2
-            0x02 => self.set(rt, sext32(self.vi[rd])),       // CFC2
-            0x05 => if rd != 0 { self.vf[rd] = self.gpr[rt] }, // QMTC2
-            0x06 => {
-                // CTC2. vi0 is always 0, vi1-15 are 16-bit.
-                let v = self.r(rt) as u32;
-                match rd {
-                    0 => {}
-                    1..=15 => self.vi[rd] = v & 0xFFFF,
-                    // FBRST: "reset VU0/VU1" buttons, nothing to remember
-                    28 => {}
-                    _ => self.vi[rd] = v,
-                }
-                if rd == 31 {
-                    return self.unknown(i, "CTC2 to CMSAR1: starting a VU1 program (VU1 isn't emulated yet)");
-                }
-            }
-            0x10..=0x1F => return self.vu0_macro(i, bus),
-            f => return self.unknown(i, format!("COP2 (VU0) {f:#04x}")),
-        }
-        Ok(())
-    }
-
-    /// A VU0 instruction run by the EE ("macro mode"). Only the few the BIOS needs so far.
-    fn vu0_macro(&mut self, i: u32, bus: &mut Bus) -> Result<(), Stop> {
-        let it = ((i >> 16) & 31) as usize;
-        let is = ((i >> 11) & 31) as usize;
-        // which of x, y, z, w the instruction works on (bit 24 = x ... bit 21 = w)
-        let fields = (0..4).filter(|f| i & (1 << (24 - f)) != 0);
-        // VU0's data memory: 4 KB, counted in 16-byte steps
-        let vu0_data = |vi: u32, f: u32| 0x1100_4000 + ((vi * 16 + f * 4) & 0xFFF);
-        let op = if i & 0x3C == 0x3C { 0x100 | (((i >> 4) & 0x7C) | (i & 3)) } else { i & 63 };
-        match op {
-            // VADD / VSUB: fd = fs +/- ft, on the chosen fields. Plain IEEE floats for now: the VU's
-            // own rounding, its lack of infinity/NaN, and its MAC/status flags aren't copied yet.
-            0x28 | 0x2C => {
-                let fd = ((i >> 6) & 31) as usize;
-                let (a, b) = (self.vf[is], self.vf[it]);
-                let lane = |v: u128, f: u32| f32::from_bits((v >> (32 * f)) as u32);
-                let mut out = self.vf[fd];
-                for f in fields {
-                    let r = if op == 0x28 { lane(a, f) + lane(b, f) } else { lane(a, f) - lane(b, f) };
-                    out = (out & !((u32::MAX as u128) << (32 * f))) | (r.to_bits() as u128) << (32 * f);
-                }
-                if fd != 0 { self.vf[fd] = out; }
-            }
-            // VSQI: store vf[fs] into VU0 memory at vi[it], then vi[it] += 1.
-            // VLQI: load vf[ft] from VU0 memory at vi[is], then vi[is] += 1.
-            0x135 => {
-                let addr = self.vi[it];
-                for f in fields { bus.write32(vu0_data(addr, f), (self.vf[is] >> (32 * f)) as u32); }
-                if it != 0 { self.vi[it] = (addr + 1) & 0xFFFF; }
-            }
-            0x134 => {
-                let addr = self.vi[is];
-                let mut out = self.vf[it];
-                for f in fields {
-                    let w = bus.read32(vu0_data(addr, f)) as u128;
-                    out = (out & !((u32::MAX as u128) << (32 * f))) | w << (32 * f);
-                }
-                if it != 0 { self.vf[it] = out; }
-                if is != 0 { self.vi[is] = (addr + 1) & 0xFFFF; }
-            }
-            // integer maths on vi registers (16 bits): VIADD, VISUB, VIADDI, VIAND, VIOR
-            0x30..=0x35 if op != 0x33 => {
-                let id = ((i >> 6) & 31) as usize;
-                let (a, b) = (self.vi[is], self.vi[it]);
-                let (dest, v) = match op {
-                    0x30 => (id, a.wrapping_add(b)),
-                    0x31 => (id, a.wrapping_sub(b)),
-                    // VIADDI: it = is + a 5-bit signed number
-                    0x32 => (it, a.wrapping_add((((i >> 6) as i32) << 27 >> 27) as u32)),
-                    0x34 => (id, a & b),
-                    _ => (id, a | b),
-                };
-                if dest != 0 && dest < 16 { self.vi[dest] = v & 0xFFFF; }
-            }
-            0x12F => {} // VNOP
-            0x13B => {} // VWAITQ: wait for a divide to finish (they're always finished)
-            // VISWR: store an integer register into VU0 memory / VILWR: load it back
-            0x13F => {
-                for f in fields { bus.write32(vu0_data(self.vi[is], f), self.vi[it] & 0xFFFF); }
-            }
-            0x13E => {
-                if let Some(f) = fields.clone().next_back() {
-                    let v = bus.read32(vu0_data(self.vi[is], f)) & 0xFFFF;
-                    if it != 0 { self.vi[it] = v; }
-                }
-            }
-            _ => return self.unknown(i, format!("VU0 macro instruction {op:#05x}")),
         }
         Ok(())
     }

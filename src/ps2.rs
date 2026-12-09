@@ -58,6 +58,10 @@ impl Ps2 {
             println!("{:>10}  ee  {pc:08x}: {op:08x}", self.ee.steps);
         }
         self.ee.step(&mut self.bus)?;
+        self.bus.tick_vus();
+        for (unit, vu) in [(0, &mut self.bus.vu0), (1, &mut self.bus.vu1)] {
+            if let Some((pc, op, what)) = vu.error.take() { return Err(Stop::Vu { unit, pc, op, what }); }
+        }
         self.bus.io.tick(1);
         self.cycles += 1;
         if self.cycles.is_multiple_of(EE_PER_IOP) { self.step_iop()?; }

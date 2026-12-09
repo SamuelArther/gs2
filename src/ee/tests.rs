@@ -48,7 +48,10 @@ impl T {
         T { ee, bus }
     }
     fn step(&mut self, n: usize) -> &mut T {
-        for _ in 0..n { self.ee.step(&mut self.bus).unwrap(); }
+        for _ in 0..n {
+            self.ee.step(&mut self.bus).unwrap();
+            self.bus.tick_vus();
+        }
         self
     }
     fn r(&self, r: usize) -> u64 { self.ee.r(r) }
@@ -548,9 +551,201 @@ fn vsqi_stores_a_vector_into_vu0_memory_and_steps_the_address() {
     // VSQI.xyzw vf1, (vi2++)
     let vsqi = (0x12 << 26) | (1 << 25) | (0xF << 21) | (2 << 16) | (1 << 11) | (0xD << 6) | 0x3D;
     let mut t = T::new(&[vsqi]);
-    t.ee.vf[1] = 0xAAAA_AAAA_BBBB_BBBB_CCCC_CCCC_DDDD_DDDD;
-    t.ee.vi[2] = 3;
+    t.bus.vu0.set_vf128(1, 0xAAAA_AAAA_BBBB_BBBB_CCCC_CCCC_DDDD_DDDD);
+    t.bus.vu0.vi[2] = 3;
     t.step(1);
     assert_eq!(t.bus.read128(0x1100_4030), 0xAAAA_AAAA_BBBB_BBBB_CCCC_CCCC_DDDD_DDDD);
-    assert_eq!(t.ee.vi[2], 4);
+    assert_eq!(t.bus.vu0.vi[2], 4);
+}
+
+// ---- VU0 macro mode (COP2) ------------------------------------------------------------------
+
+fn cop2(funct: u32, dest: u32, ft: u32, fs: u32, fd: u32) -> u32 { (0x12 << 26) | (1 << 25) | (dest << 21) | (ft << 16) | (fs << 11) | (fd << 6) | funct }
+fn cop2x(e: u32, dest: u32, ft: u32, fs: u32) -> u32 { cop2(0x3C | (e & 3), dest, ft, fs, e >> 2) }
+fn qmtc2(rt: u32, fd: u32) -> u32 { (0x12 << 26) | (5 << 21) | (rt << 16) | (fd << 11) }
+fn qmfc2(rt: u32, fd: u32) -> u32 { (0x12 << 26) | (1 << 21) | (rt << 16) | (fd << 11) }
+fn cfc2(rt: u32, id: u32) -> u32 { (0x12 << 26) | (2 << 21) | (rt << 16) | (id << 11) }
+fn ctc2(rt: u32, id: u32) -> u32 { (0x12 << 26) | (6 << 21) | (rt << 16) | (id << 11) }
+fn vcallms(at: u32) -> u32 { (0x12 << 26) | (1 << 25) | (at << 6) | 0x38 }
+const VCALLMSR: u32 = (0x12 << 26) | (1 << 25) | (27 << 11) | 0x39;
+const INTERLOCK: u32 = 1;
+
+fn floats(x: f32, y: f32, z: f32, w: f32) -> u128 { crate::vu::to128([x.to_bits(), y.to_bits(), z.to_bits(), w.to_bits()]) }
+
+/// Put a micro program into VU0's micro memory (through the EE's view of it) at pair `at`.
+fn vu0_program(t: &mut T, at: u32, pairs: &[(u32, u32)]) {
+    for (n, (upper, lower)) in pairs.iter().enumerate() {
+        let a = 0x1100_0000 + 8 * (at + n as u32);
+        t.bus.write32(a, *lower);
+        t.bus.write32(a + 4, *upper);
+    }
+}
+const VNOPU: u32 = 0x0000_02FF;
+const VNOPL: u32 = 0x8000_033C;
+const VEBIT: u32 = 1 << 30;
+
+#[test]
+fn macro_vadd_vmul_and_flags() {
+    let mut t = T::new(&[
+        qmtc2(1, 1), qmtc2(2, 2),
+        cop2(0x28, 0xF, 2, 1, 3),       // VADD.xyzw vf3, vf1, vf2
+        cop2(0x2A, 0x8, 2, 1, 4),       // VMUL.x vf4, vf1, vf2
+        cop2(0x2C, 0xF, 1, 1, 5),       // VSUB.xyzw vf5, vf1, vf1 -> all zero
+        qmfc2(3, 3), qmfc2(4, 4),
+        cfc2(5, 17), cfc2(6, 16),       // MAC and status flags
+    ]);
+    t.ee.gpr[1] = floats(1.0, 2.0, 3.0, 4.0);
+    t.ee.gpr[2] = floats(0.5, -4.0, 1.0, 1.0);
+    t.step(9);
+    assert_eq!(t.ee.gpr[3], floats(1.5, -2.0, 4.0, 5.0));
+    assert_eq!(t.ee.gpr[4] as u32, 0.5f32.to_bits());
+    assert_eq!(t.r(5), 0xF, "Z for all four fields");
+    assert_eq!(t.r(6) & 0xF, 1, "status Z");
+}
+
+#[test]
+fn macro_multiply_add_cross_product_and_divide() {
+    let mut t = T::new(&[
+        qmtc2(1, 1), qmtc2(2, 2),
+        cop2x(0x2E, 0xE, 2, 1),          // VOPMULA.xyz ACC, vf1, vf2
+        cop2(0x2E, 0xE, 1, 2, 3),        // VOPMSUB.xyz vf3, vf2, vf1
+        cop2x(0x38, 0, 2, 1) | (1 << 21), // VDIV Q, vf1.y, vf2.x
+        cop2x(0x3B, 0, 0, 0),            // VWAITQ
+        cfc2(4, 22),                     // Q
+        qmfc2(5, 3),
+        cop2x(0x39, 0, 1, 0) | (2 << 23), // VSQRT Q, vf1.z
+        cfc2(6, 22),
+    ]);
+    t.ee.gpr[1] = floats(1.0, 2.0, 9.0, 0.0);
+    t.ee.gpr[2] = floats(4.0, 5.0, 6.0, 0.0);
+    t.step(10);
+    assert_eq!(t.r(4) as u32, 0.5f32.to_bits(), "2 / 4");
+    assert_eq!(t.ee.gpr[5], floats(-33.0, 30.0, -3.0, 0.0), "(1,2,9) x (4,5,6)");
+    assert_eq!(t.r(6) as u32, 3.0f32.to_bits());
+}
+
+#[test]
+fn macro_integer_ops_loads_and_stores() {
+    let mut t = T::new(&[
+        cop2(0x32, 0, 1, 0, 5),          // VIADDI vi1, vi0, 5
+        cop2(0x30, 0, 1, 1, 2),          // VIADD vi2, vi1, vi1
+        cop2x(0x3D, 0xF, 3, 2),          // VMFIR.xyzw vf3, vi2
+        cop2x(0x35, 0xF, 1, 3),          // VSQI.xyzw vf3, (vi1++)
+        cop2x(0x36, 0xF, 4, 1),          // VLQD.xyzw vf4, (--vi1)
+        cop2x(0x3C, 0, 6, 4),            // VMTIR vi6, vf4.x
+        cfc2(7, 6), cfc2(8, 1),
+    ]);
+    t.step(8);
+    assert_eq!(t.bus.read128(0x1100_4050), 0x0000_000A_0000_000A_0000_000A_0000_000A, "VU0 data at quadword 5");
+    assert_eq!(t.bus.vu0.vf[4], [10; 4]);
+    assert_eq!((t.r(7), t.r(8)), (10, 5));
+}
+
+#[test]
+fn lqc2_and_sqc2() {
+    let mut t = T::new(&[lui(1, 0x8000), ori(1, 1, 0x8000), i_op(0x36, 1, 7, 0), i_op(0x3E, 1, 7, 0x10)]);
+    t.bus.write128(DATA, 0x1111_2222_3333_4444_5555_6666_7777_8888);
+    t.step(4);
+    assert_eq!(t.bus.vu0.vf128(7), 0x1111_2222_3333_4444_5555_6666_7777_8888);
+    assert_eq!(t.bus.read128(DATA + 0x10), 0x1111_2222_3333_4444_5555_6666_7777_8888);
+}
+
+#[test]
+fn vcallms_runs_a_micro_program_and_qmfc2_i_waits_for_it() {
+    let mut t = T::new(&[
+        vcallms(4),                      // start VU0 at pair 4
+        qmfc2(1, 5),                     // no interlock: reads vf5 at once (not done yet)
+        qmfc2(2, 5) | INTERLOCK,         // waits until the program ends
+        NOP,
+    ]);
+    // the program: a divide (7 cycles) and a WAITQ, then vf5 = vf0 + vf0.w = (1, 1, 1, 2)
+    let div = 0x8000_03BC | (3 << 23); // DIV Q, vf0.x / vf0.w
+    let waitq = 0x8000_03BF;
+    vu0_program(&mut t, 4, &[
+        (VNOPU, div), (VNOPU, waitq),
+        ((0xF << 21) | (5 << 6) | 0x03, VNOPL), // ADDw.xyzw vf5, vf0, vf0
+        (VNOPU | VEBIT, VNOPL), (VNOPU, VNOPL),
+    ]);
+    t.step(2);
+    assert!(t.bus.vu0.running);
+    assert_eq!(t.ee.gpr[1], 0, "plain QMFC2 didn't wait");
+    let mut waited = 0;
+    while t.ee.pc == CODE + 8 {
+        t.step(1);
+        waited += 1;
+        assert!(waited < 100);
+    }
+    assert!(waited > 5, "QMFC2.I waited for the program ({waited} cycles)");
+    assert!(!t.bus.vu0.running);
+    assert_eq!(t.ee.gpr[2], floats(1.0, 1.0, 1.0, 2.0));
+}
+
+#[test]
+fn ctc2_i_waits_for_the_m_bit_and_macro_ops_wait_for_the_end() {
+    let mut t = T::new(&[
+        addiu(1, 0, 0x20), ctc2(1, 27), // CMSAR0 = pair 0x20
+        VCALLMSR,
+        ctc2(1, 5) | INTERLOCK,          // waits for the M bit
+        cop2(0x28, 0xF, 0, 0, 6),        // VADD vf6, vf0, vf0: waits for the end
+        NOP,
+    ]);
+    let mbit = 1 << 29;
+    vu0_program(&mut t, 0x20, &[
+        (VNOPU, VNOPL), (VNOPU, VNOPL), (VNOPU, VNOPL),
+        (VNOPU | mbit, VNOPL),
+        (VNOPU, VNOPL), (VNOPU, VNOPL), (VNOPU, VNOPL), (VNOPU, VNOPL),
+        (VNOPU | VEBIT, VNOPL), (VNOPU, VNOPL),
+    ]);
+    t.step(3);
+    assert!(t.bus.vu0.running);
+    let mut n = 0;
+    while t.ee.pc == CODE + 12 { t.step(1); n += 1; }
+    assert!(t.bus.vu0.m_passed && t.bus.vu0.running, "CTC2.I went on after the M bit ({n} cycles), before the end");
+    assert_eq!(t.bus.vu0.vi[5], 0x20);
+    while t.ee.pc == CODE + 16 { t.step(1); }
+    assert!(!t.bus.vu0.running, "VADD waited for the program to end");
+    assert_eq!(t.bus.vu0.vf[6], [0, 0, 0, 0x4000_0000]);
+}
+
+#[test]
+fn bc2_branches_on_vu0_running() {
+    let mut t = T::new(&[
+        vcallms(0),
+        (0x12 << 26) | (8 << 21) | (1 << 16) | 2, // BC2T +2: VU0 is running
+        NOP,
+        addiu(1, 0, 1), // skipped
+        addiu(2, 0, 1),
+    ]);
+    vu0_program(&mut t, 0, &[(VNOPU, VNOPL), (VNOPU, VNOPL), (VNOPU | VEBIT, VNOPL), (VNOPU, VNOPL)]);
+    t.step(4);
+    assert_eq!((t.r(1), t.r(2)), (0, 1));
+}
+
+#[test]
+fn vu_memory_on_the_ee_bus() {
+    let mut bus = Bus::new(vec![]);
+    bus.write32(0x1100_0010, 0x1234);
+    assert_eq!(bus.read32(0x1100_1010), 0x1234, "VU0 micro memory repeats every 4 KB");
+    assert_eq!(bus.vu0.code[0x10], 0x34);
+    bus.write32(0x1100_4020, 0x5678);
+    assert_eq!(bus.read32(0x1100_7020), 0x5678, "and so does its data memory");
+    assert_eq!(bus.vu0.load(2, &None)[0], 0x5678);
+    bus.write32(0x1100_BFFC, 0xAAAA);
+    assert_eq!(bus.vu1.code[0x3FFC], 0xAA, "VU1 micro memory: 16 KB");
+    bus.write128(0x1100_C000 + 0x3FF0, 7);
+    assert_eq!(bus.vu1.load(0x3FF, &None), [7, 0, 0, 0]);
+}
+
+#[test]
+fn ctc2_cmsar1_starts_vu1() {
+    let mut t = T::new(&[addiu(1, 0, 8), ctc2(1, 31), cfc2(2, 29)]);
+    for (n, (u, l)) in [(VNOPU, 0x8000_0000 | (5 << 16) | (5 << 6) | 0x32), (VNOPU | VEBIT, VNOPL), (VNOPU, VNOPL)].iter().enumerate() {
+        t.bus.write32(0x1100_8000 + 64 + 8 * n as u32, *l);
+        t.bus.write32(0x1100_8000 + 64 + 8 * n as u32 + 4, *u);
+    }
+    t.step(3);
+    assert_eq!(t.r(2) & 0x100, 0x100, "VPU-STAT says VU1 is busy");
+    t.step(5);
+    assert!(!t.bus.vu1.running);
+    assert_eq!(t.bus.vu1.vi[5], 5, "VU1 ran IADDI vi5, vi0, 5");
 }

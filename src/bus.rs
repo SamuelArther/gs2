@@ -7,7 +7,10 @@
 //! | --- | --- |
 //! | 0x0000_0000 | Main RAM (RDRAM), 32 MB |
 //! | 0x1000_0000 | EE hardware registers: timers, DMA, interrupts, ... (see `io.rs`) |
-//! | 0x1100_0000 | VU0/VU1 code and data memory |
+//! | 0x1100_0000 | VU0 micro memory (4 KB, repeated to fill 16 KB) |
+//! | 0x1100_4000 | VU0 data memory (4 KB, repeated to fill 16 KB) |
+//! | 0x1100_8000 | VU1 micro memory (16 KB) |
+//! | 0x1100_C000 | VU1 data memory (16 KB) |
 //! | 0x1200_0000 | GS privileged registers (see `io.rs`) |
 //! | 0x1C00_0000 | The IOP's 2 MB of RAM (the EE can peek at it) |
 //! | 0x1FC0_0000 | BIOS ROM, 4 MB |
@@ -17,15 +20,18 @@
 //! The IOP (the PS2's second CPU) has its own, different, memory map, further down (`iop_read32`
 //! and friends). Both CPUs share the BIOS ROM, the IOP's RAM and the SIF.
 
+use crate::dmac::Dmac;
+use crate::gif::Gif;
 use crate::io::{Access, Io};
 use crate::iop::io::IopIo;
 use crate::sif::Sif;
+use crate::vif::Vif;
+use crate::vu::Vu;
 
 pub const RAM_SIZE: usize = 32 * 1024 * 1024;
 pub const BIOS_SIZE: usize = 4 * 1024 * 1024;
 pub const SCRATCH_SIZE: usize = 16 * 1024;
 pub const IOP_RAM_SIZE: usize = 2 * 1024 * 1024;
-pub const VU_MEM_SIZE: usize = 64 * 1024;
 pub const IOP_SCRATCH_SIZE: usize = 1024;
 
 /// Where a virtual address really points.
@@ -34,7 +40,8 @@ enum Target {
     Scratch(usize),
     Bios(usize),
     IopRam(usize),
-    VuMem(usize),
+    /// which VU memory (0 = VU0 code, 1 = VU0 data, 2 = VU1 code, 3 = VU1 data) and where in it
+    VuMem(usize, usize),
     /// Hardware registers, or a hole nothing is wired to: `io.rs` deals with both.
     Io(u32),
 }
@@ -44,7 +51,14 @@ pub struct Bus {
     pub bios: Vec<u8>,
     pub scratch: Vec<u8>,
     pub iop_ram: Vec<u8>,
-    pub vu_mem: Vec<u8>,
+    /// the two vector units (their memories are in here too)
+    pub vu0: Vu,
+    pub vu1: Vu,
+    /// the VIFs that feed them, the GIF, and DMA channels 0-2 that feed those
+    pub vif0: Vif,
+    pub vif1: Vif,
+    pub gif: Gif,
+    pub dmac: Dmac,
     pub io: Io,
     /// the IOP's 1 KB scratchpad (it's really a piece of its data cache)
     pub iop_scratch: Vec<u8>,
@@ -63,7 +77,12 @@ impl Bus {
             bios: rom,
             scratch: vec![0; SCRATCH_SIZE],
             iop_ram: vec![0; IOP_RAM_SIZE],
-            vu_mem: vec![0; VU_MEM_SIZE],
+            vu0: Vu::new(0),
+            vu1: Vu::new(1),
+            vif0: Vif::new(0),
+            vif1: Vif::new(1),
+            gif: Gif::new(),
+            dmac: Dmac::new(),
             io: Io::new(),
             iop_scratch: vec![0; IOP_SCRATCH_SIZE],
             iop_io: IopIo::new(),
@@ -89,7 +108,10 @@ impl Bus {
         };
         match phys {
             0x0000_0000..=0x01FF_FFFF => Target::Ram(phys as usize),
-            0x1100_0000..=0x1100_FFFF => Target::VuMem((phys - 0x1100_0000) as usize),
+            0x1100_0000..=0x1100_FFFF => {
+                let at = (phys - 0x1100_0000) as usize;
+                Target::VuMem(at >> 14, at & 0x3FFF)
+            }
             0x1C00_0000..=0x1C1F_FFFF => Target::IopRam((phys - 0x1C00_0000) as usize),
             0x1FC0_0000..=0x1FFF_FFFF => Target::Bios((phys - 0x1FC0_0000) as usize),
             _ => Target::Io(phys),
@@ -109,7 +131,7 @@ impl Bus {
             Target::Scratch(a) => mem(&self.scratch, a),
             Target::Bios(a) => mem(&self.bios, a),
             Target::IopRam(a) => mem(&self.iop_ram, a),
-            Target::VuMem(a) => mem(&self.vu_mem, a),
+            Target::VuMem(m, a) => { let v = self.vu_mem(m); mem(v, a & (v.len() - 1)) }
             Target::Io(p) => {
                 // registers are 32 bits wide: wider reads are several 32-bit reads in a row,
                 // narrower ones take their bytes out of the 32-bit register they're in
@@ -129,7 +151,11 @@ impl Bus {
             Target::Ram(a) => self.ram[a..a + N].copy_from_slice(&bytes[..N]),
             Target::Scratch(a) => self.scratch[a..a + N].copy_from_slice(&bytes[..N]),
             Target::IopRam(a) => self.iop_ram[a..a + N].copy_from_slice(&bytes[..N]),
-            Target::VuMem(a) => self.vu_mem[a..a + N].copy_from_slice(&bytes[..N]),
+            Target::VuMem(m, a) => {
+                let v = self.vu_mem(m);
+                let a = a & (v.len() - 1);
+                v[a..a + N].copy_from_slice(&bytes[..N]);
+            }
             Target::Bios(a) => self.io.note_rom_write(0x1FC0_0000 + a as u32, value as u32),
             Target::Io(p) => {
                 if N >= 4 {
@@ -148,8 +174,13 @@ impl Bus {
         }
     }
 
-    /// An EE hardware register: the SIF's go to the SIF, the rest to `io.rs`.
+    /// An EE hardware register: the SIF's go to the SIF; the VIFs', the GIF's and DMA
+    /// channels 0-2's to them; the rest to `io.rs`.
     fn ee_reg_read(&mut self, p: u32) -> u32 {
+        if let Some(value) = self.vif_gif_read(p) {
+            self.io.last = Some(Access { write: false, addr: p, value });
+            return value;
+        }
         if Sif::ee_owns(p) {
             let value = self.sif.ee_read(p);
             self.io.last = Some(Access { write: false, addr: p, value });
@@ -160,12 +191,82 @@ impl Bus {
     }
 
     fn ee_reg_write(&mut self, p: u32, value: u32) {
+        if self.vif_gif_write(p, value) {
+            self.io.last = Some(Access { write: true, addr: p, value });
+            return;
+        }
         if Sif::ee_owns(p) {
             self.io.last = Some(Access { write: true, addr: p, value });
             self.sif.ee_write(p, value);
         } else {
             self.io.write32(p, value);
         }
+    }
+
+    /// One of the four VU memories, by number (see `Target::VuMem`).
+    fn vu_mem(&mut self, which: usize) -> &mut Vec<u8> {
+        match which {
+            0 => &mut self.vu0.code,
+            1 => &mut self.vu0.data,
+            2 => &mut self.vu1.code,
+            _ => &mut self.vu1.data,
+        }
+    }
+
+    /// Let one EE clock cycle pass for the vector units (they run at the EE's speed), the
+    /// VIFs feeding them and the DMA channels feeding those.
+    /// VU0 can see VU1's registers, so it gets VU1 handed to it.
+    pub fn tick_vus(&mut self) {
+        if self.vu0.running {
+            let vu1 = &mut self.vu1;
+            self.vu0.tick(&mut Some(vu1));
+        }
+        if self.vu1.running {
+            self.vu1.tick(&mut None);
+            // XGKICK: VU1 sends a GS packet to the GIF
+            for at in std::mem::take(&mut self.vu1.gif_kicks) { self.gif.kick(&self.vu1.data, at); }
+        }
+        if !self.vif0.fifo.is_empty() { self.vif0.run(&mut self.vu0, &mut self.gif); }
+        if !self.vif1.fifo.is_empty() { self.vif1.run(&mut self.vu1, &mut self.gif); }
+        if self.dmac.waiting() { self.ee_dma_run(); }
+        // a D or T bit stopping a program interrupts the EE (INTC 6 = VU0, 7 = VU1), and so
+        // does a VIFcode with its interrupt bit (INTC 4 = VIF0, 5 = VIF1)
+        if std::mem::take(&mut self.vu0.interrupt) { self.io.intc_stat |= 1 << 6; }
+        if std::mem::take(&mut self.vu1.interrupt) { self.io.intc_stat |= 1 << 7; }
+        if std::mem::take(&mut self.vif0.interrupt) { self.io.intc_stat |= 1 << 4; }
+        if std::mem::take(&mut self.vif1.interrupt) { self.io.intc_stat |= 1 << 5; }
+    }
+
+    /// The GIF's registers (0x1000_3000), the VIFs' (0x1000_3800 / 0x1000_3C00), their FIFOs
+    /// (0x1000_4000 / 0x1000_5000 / 0x1000_6000) and DMA channels 0-2.
+    fn vif_gif_read(&mut self, p: u32) -> Option<u32> {
+        Some(match p {
+            0x1000_3000..=0x1000_30FF => self.gif.read(p),
+            0x1000_3800..=0x1000_3BFF => self.vif0.read(p, &self.vu0),
+            0x1000_3C00..=0x1000_3FFF => self.vif1.read(p, &self.vu1),
+            // the FIFOs can't be read (VIF1's can, for reading back from the GS: nothing there)
+            0x1000_4000..=0x1000_6FFF => 0,
+            _ => match Dmac::channel_of(p) {
+                Some(ch) => self.dmac.read(ch, p),
+                None => return None,
+            },
+        })
+    }
+
+    fn vif_gif_write(&mut self, p: u32, v: u32) -> bool {
+        match p {
+            0x1000_3000..=0x1000_30FF => self.gif.write(p, v),
+            0x1000_3800..=0x1000_3BFF => self.vif0.write(p, v),
+            0x1000_3C00..=0x1000_3FFF => self.vif1.write(p, v),
+            0x1000_4000..=0x1000_4FFF => self.vif0.fifo_write32(p, v),
+            0x1000_5000..=0x1000_5FFF => self.vif1.fifo_write32(p, v),
+            0x1000_6000..=0x1000_6FFF => self.gif.fifo_write32(p, v),
+            _ => match Dmac::channel_of(p) {
+                Some(ch) => { if self.dmac.write(ch, p, v) { self.ee_dma_run(); } }
+                None => return false,
+            },
+        }
+        true
     }
 
     pub fn read8(&mut self, a: u32) -> u8 { self.read::<1>(a) as u8 }
