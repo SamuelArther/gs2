@@ -4,9 +4,15 @@ use gs2::io::reg_name;
 use gs2::ps2::{Outcome, Ps2};
 use std::collections::BTreeSet;
 
+/// Who and what this is (fROM0 is the family of emulators GS2 belongs to; it's a beta until
+/// it's completely done).
+const BANNER: &str = concat!("GS2 ", env!("CARGO_PKG_VERSION"), " beta, part of fROM0. \u{a9} fROM0, Samuel Arther 2026");
+
 const USAGE: &str = "usage: gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--screenshot FILE.png] [--wav FILE.wav] [--memcard FILE] [--no-memcard] [--press BUTTONS@WHEN]... [--steps N] [--trace] [--trace-iop]
 
-  --bios FILE   the PS2 BIOS to run (default: the 4 MB file in ~/.gs2/bios/)
+  --bios FILE   the PS2 BIOS to run (default: the 4 MB file in ~/.gs2/bios/); a copy
+                is kept in ~/.gs2/bios/ so it's found from then on
+  (a file given on its own, or dropped onto gs2, is the BIOS if it's 4 MB, else a disc)
   --disc ISO    put this disc image in the drive
   --fast-boot   start the disc's program straight away (skip the BIOS menu)
   --screenshot FILE.png
@@ -54,15 +60,31 @@ fn main() {
             }
             "--trace" => trace = true,
             "--trace-iop" => trace_iop = true,
-            "-h" | "--help" => { println!("{USAGE}"); return; }
+            "-h" | "--help" => { println!("{BANNER}\n\n{USAGE}"); return; }
+            // a file given on its own (as when it's dropped onto gs2): a 4 MB one is a BIOS,
+            // anything else a disc image
+            other if !other.starts_with('-') && std::path::Path::new(other).is_file() => {
+                let size = std::fs::metadata(other).map(|m| m.len()).unwrap_or(0);
+                if size == gs2::bus::BIOS_SIZE as u64 { bios_choice = Some(other.to_string()) } else { disc = Some(other.to_string()) }
+            }
             other => fail(&format!("I don't know \"{other}\"\n\n{USAGE}")),
         }
     }
 
+    println!("[gs2] {BANNER}");
     let bios = gs2::bios::load(bios_choice.as_deref()).unwrap_or_else(|e| fail(&e));
     let known = bios.known_as().map(|n| format!(" [{n}]")).unwrap_or_else(|| " [not a dump GS2 knows]".into());
     println!("[gs2] BIOS: {}{known}", bios.path.display());
     println!("[gs2] md5 {}, version {}", bios.md5, bios.version.as_deref().unwrap_or("?"));
+    // a BIOS from somewhere else: keep a copy where GS2 looks, so it works next time without
+    // saying where (even if the original goes)
+    if bios_choice.is_some() {
+        match gs2::bios::keep_copy(&bios, &gs2::bios::bios_dir()) {
+            Ok(Some(to)) => println!("[gs2] Saved your BIOS to {}, so it keeps working even if you delete the original", to.display()),
+            Ok(None) => {}
+            Err(e) => println!("[gs2] (couldn't keep a copy of the BIOS: {e})"),
+        }
+    }
 
     let mut ps2 = Ps2::new(bios.rom);
     if let Some(d) = &disc {

@@ -30,12 +30,50 @@ impl Bios {
 
 pub fn load_file(path: &Path) -> Result<Bios, String> {
     let rom = std::fs::read(path).map_err(|e| format!("couldn't read the BIOS at {}: {e}", path.display()))?;
-    if rom.len() != BIOS_SIZE {
-        return Err(format!("{} isn't a PS2 BIOS (it's {} bytes, a PS2 BIOS is exactly 4 MB)", path.display(), rom.len()));
-    }
+    check(&rom).map_err(|why| format!("{} isn't a PS2 BIOS ({why})", path.display()))?;
     let md5 = md5_hex(&rom);
     let version = romver(&rom);
     Ok(Bios { rom, path: path.to_path_buf(), md5, version })
+}
+
+/// Does this look like a PS2 BIOS dump? Exactly 4 MB, with a table of contents (ROMDIR) whose
+/// first entry is RESET.
+pub fn check(rom: &[u8]) -> Result<(), String> {
+    if rom.len() != BIOS_SIZE {
+        return Err(format!("it's {} bytes, a PS2 BIOS is exactly 4 MB", rom.len()));
+    }
+    if romdir(rom).is_none() { return Err("there's no ROMDIR table of contents in it".into()); }
+    Ok(())
+}
+
+/// A BIOS loaded from somewhere else is copied into `dir` (~/.gs2/bios/), so it's found
+/// from then on without saying where, even if the original goes. Nothing is copied when
+/// the BIOS is already in there, or the same dump (same MD5) is. Says where the copy went.
+/// (The original is never moved or changed.)
+pub fn keep_copy(bios: &Bios, dir: &Path) -> Result<Option<PathBuf>, String> {
+    let inside = |p: &Path| p.parent().and_then(|d| d.canonicalize().ok()) == dir.canonicalize().ok();
+    if inside(&bios.path) { return Ok(None); }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.metadata().map(|m| m.len() == BIOS_SIZE as u64).unwrap_or(false)
+                && std::fs::read(&p).map(|d| md5_hex(&d) == bios.md5).unwrap_or(false)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("couldn't make {}: {e}", dir.display()))?;
+    let name = bios.path.file_name().map(PathBuf::from).unwrap_or_else(|| "bios.bin".into());
+    // (a different file of the same name there already: add the start of the MD5 to the name)
+    let mut to = dir.join(&name);
+    if to.exists() {
+        let stem = name.file_stem().unwrap_or_default().to_string_lossy();
+        let ext = name.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        to = dir.join(format!("{stem}-{}{ext}", &bios.md5[..8]));
+    }
+    std::fs::write(&to, &bios.rom).map_err(|e| format!("couldn't copy the BIOS to {}: {e}", to.display()))?;
+    Ok(Some(to))
 }
 
 /// Load the BIOS: the file you named, or else the first 4 MB file in ~/.gs2/bios/.
@@ -59,8 +97,12 @@ pub fn load(choice: Option<&str>) -> Result<Bios, String> {
 /// files, ROMVER, is a short text that says which version this is. The table is a list of
 /// 16-byte entries: a 10-byte name, 2 bytes of extra-info size, then the file's size.
 /// It starts with an entry called "RESET".
+fn romdir(rom: &[u8]) -> Option<usize> {
+    (0..rom.len().saturating_sub(16)).step_by(16).find(|&i| &rom[i..i + 6] == b"RESET\0")
+}
+
 fn romver(rom: &[u8]) -> Option<String> {
-    let start = (0..rom.len().saturating_sub(16)).step_by(16).find(|&i| &rom[i..i + 6] == b"RESET\0")?;
+    let start = romdir(rom)?;
     let mut offset = 0usize;
     for entry in rom[start..].chunks(16) {
         if entry.len() < 16 || entry[0] == 0 { break; }
@@ -116,6 +158,48 @@ mod tests {
     fn md5_matches_the_rfc_examples() {
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    /// A pretend 4 MB BIOS: a ROMDIR at 0x2000 (RESET, ROMDIR), and `tag` to tell them apart.
+    fn pretend_bios(tag: u8) -> Vec<u8> {
+        let mut rom = vec![0u8; BIOS_SIZE];
+        rom[0x2000..0x2006].copy_from_slice(b"RESET\0");
+        rom[0x2010..0x2017].copy_from_slice(b"ROMDIR\0");
+        rom[0] = tag;
+        rom
+    }
+
+    #[test]
+    fn a_bios_from_elsewhere_is_copied_in_once() {
+        let base = std::env::temp_dir().join(format!("gs2-bios-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (from, dir) = (base.join("downloads"), base.join("home").join(".gs2").join("bios"));
+        std::fs::create_dir_all(&from).unwrap();
+        let original = from.join("scph30001.bin");
+        std::fs::write(&original, pretend_bios(1)).unwrap();
+        let bios = load_file(&original).unwrap();
+        let copy = keep_copy(&bios, &dir).unwrap().expect("a copy");
+        assert_eq!(copy, dir.join("scph30001.bin"));
+        assert_eq!(std::fs::read(&copy).unwrap(), bios.rom);
+        assert!(original.exists(), "the original stays");
+        // again: it's already there
+        assert_eq!(keep_copy(&bios, &dir).unwrap(), None);
+        // the copy itself, loaded from the folder: nothing to do
+        assert_eq!(keep_copy(&load_file(&copy).unwrap(), &dir).unwrap(), None);
+        // a different dump with the same name gets its own name
+        std::fs::write(&original, pretend_bios(2)).unwrap();
+        let other = load_file(&original).unwrap();
+        let copy2 = keep_copy(&other, &dir).unwrap().expect("a second copy");
+        assert_ne!(copy2, copy);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        // not a BIOS: refused (and so never copied)
+        let small = from.join("small.bin");
+        std::fs::write(&small, vec![0u8; 1024]).unwrap();
+        assert!(load_file(&small).is_err());
+        let no_romdir = from.join("zeros.bin");
+        std::fs::write(&no_romdir, vec![0u8; BIOS_SIZE]).unwrap();
+        assert!(load_file(&no_romdir).err().unwrap().contains("ROMDIR"));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

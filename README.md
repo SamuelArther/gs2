@@ -28,7 +28,9 @@ documentation, and accuracy proven by tests.
 ## Running it
 
 GS2 needs a PS2 BIOS. It doesn't come with one: use the one from your own PS2. Put it in
-`~/.gs2/bios/` (any 4 MB BIOS dump in there is found by itself), or name it with `--bios`.
+`~/.gs2/bios/` (any 4 MB BIOS dump in there is found by itself), or name it with `--bios`
+(or drop it onto gs2): GS2 checks it's a PS2 BIOS (4 MB, with the ROM's table of contents) and
+keeps a copy in `~/.gs2/bios/`, so it's found from then on even if the original is deleted.
 
 ```
 cargo build --release
@@ -245,8 +247,8 @@ instructions (checking the words "Sony Computer Entertainment" are on the screen
 `tests/autotests.rs` runs unknownbrackets' ps2autotests (test programs with the output a real PS2
 gives) when `GS2_AUTOTESTS` points at them, with a TTY like ps2link's attached (`Iop::host_tty`:
 the BIOS's own TTY says it wrote nothing, and the IOP's file service then drops most of an EE
-program's `printf`): 55 of the 78 pass, among them all the IOP ones (CPU and kernel), the EE
-kernel's and the GS's; the rest are EE CPU, FPU, VIF and VU details still to fix.
+program's `printf`): 77 of the 78 pass. The one left, `vu/lower/efu` (EATAN of 0), needs
+measurements from a real PS2 to get right.
 `tests/sound.rs` boots it twice at once with `--wav`, checks both runs made exactly the same
 sound, silent until the boot animation and then the boot sound; it also fast-boots GTA III (if
 it's there) and checks its intro movie's sound comes out through core 0's AutoDMA input.
