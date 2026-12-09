@@ -107,7 +107,7 @@ impl Cop0 {
 
     pub fn set_interrupt_lines(&mut self, int0: bool, int1: bool) {
         let c = &mut self.regs[CAUSE];
-        *c = (*c & !(CAUSE_IP2 | CAUSE_IP3)) | if int0 { CAUSE_IP2 } else { 0 } | if int1 { CAUSE_IP3 } else { 0 };
+        *c = (*c & !(CAUSE_IP2 | CAUSE_IP3)) | CAUSE_IP2 * int0 as u32 | CAUSE_IP3 * int1 as u32;
     }
 
     /// Is there an interrupt that's switched on and allowed to happen right now?

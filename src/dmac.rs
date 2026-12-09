@@ -203,9 +203,13 @@ impl Dmac {
 
     /// Interrupt line 1 into the EE: a channel finished (and its mask bit is set), a stall, the
     /// MFIFO ran empty, or a bus error.
+    #[inline]
     pub fn int1(&self) -> bool {
+        // a channel's flag and its mask, SIS and SIM, MEIS and MEIM (each mask is 16 bits above
+        // its flag), or BEIS on its own (looked at every instruction: no branches)
+        const _: () = assert!(SIM == SIS << 16 && MEIM == MEIS << 16);
         let s = self.stat;
-        s & (s >> 16) & 0x3FF != 0 || (s & SIS != 0 && s & SIM != 0) || (s & MEIS != 0 && s & MEIM != 0) || s & BEIS != 0
+        s & (((s >> 16) & (0x3FF | SIS | MEIS)) | BEIS) != 0
     }
 
     /// CPCOND0, what BC0F/BC0T test: every channel picked in D_PCR.CPC has finished.
@@ -657,6 +661,21 @@ impl Bus {
 
 #[cfg(test)]
 mod tests {
+
+    /// INT1 worked out without branches says the same as spelling it out.
+    #[test]
+    fn int1_matches_its_definition() {
+        let mut d = Bus::new(vec![]).dmac;
+        let mut x = 0x1234_5678_9ABC_DEF1u64;
+        for n in 0..200_000u32 {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            // mostly random, sometimes only one bit or none
+            let s = match n % 4 { 0 => x as u32, 1 => 1 << (x % 32), 2 => (x as u32) & (x >> 32) as u32, _ => 0 };
+            d.stat = s;
+            let spelled = s & (s >> 16) & 0x3FF != 0 || (s & SIS != 0 && s & SIM != 0) || (s & MEIS != 0 && s & MEIM != 0) || s & BEIS != 0;
+            assert_eq!(d.int1(), spelled, "stat {s:#010x}");
+        }
+    }
     use super::*;
 
     fn bus() -> Bus {
