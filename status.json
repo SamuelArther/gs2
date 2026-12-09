@@ -1,0 +1,25 @@
+{
+  "name": "GS2",
+  "console": "PlayStation 2",
+  "status": "wip",
+  "version": "0.1.0",
+  "updated": "2026-12-09",
+  "suites": [
+    {
+      "name": "Unit tests",
+      "pass": 247,
+      "fail": 0,
+      "skip": 0,
+      "total": 247,
+      "note": "cargo test --lib"
+    },
+    {
+      "name": "ps2autotests",
+      "pass": 77,
+      "fail": 1,
+      "skip": 0,
+      "total": 78,
+      "note": "vu/lower/efu still open"
+    }
+  ]
+}
