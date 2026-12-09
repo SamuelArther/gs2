@@ -162,16 +162,19 @@ fn fail(msg: &str) -> ! {
 
 /// A `--press` argument: buttons joined with +, an @, and when (a number, or with M or G).
 fn press(arg: &str) -> gs2::ps2::Press {
-    let bad = || fail(&format!("--press wants BUTTONS@WHEN, like start@1500M, not \"{arg}\""));
-    let (names, when) = arg.split_once('@').unwrap_or_else(bad);
+    let bad = || -> ! { fail(&format!("--press wants BUTTONS@WHEN, like start@1500M, not \"{arg}\"")) };
+    let Some((names, when)) = arg.split_once('@') else { bad() };
     let mut buttons = 0;
-    for n in names.split('+') { buttons |= gs2::iop::pad::button(n).unwrap_or_else(bad); }
+    for n in names.split('+') {
+        let Some(b) = gs2::iop::pad::button(n) else { bad() };
+        buttons |= b;
+    }
     let when = when.replace(['_', ','], "").to_ascii_uppercase();
     let (num, scale) = match when.strip_suffix('G') {
         Some(n) => (n.to_string(), 1e9),
         None => match when.strip_suffix('M') { Some(n) => (n.to_string(), 1e6), None => (when.clone(), 1.0) },
     };
-    let at = (num.parse::<f64>().unwrap_or_else(|_| bad()) * scale) as u64;
+    let Ok(n) = num.parse::<f64>() else { bad() };
     // a tenth of a second at the EE's 294.912 MHz
-    gs2::ps2::Press { at, len: 29_491_200, buttons }
+    gs2::ps2::Press { at: (n * scale) as u64, len: 29_491_200, buttons }
 }
