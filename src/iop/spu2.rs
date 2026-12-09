@@ -11,8 +11,9 @@
 //!   ATTR bits 4-5 = 2 to write, 3 to read; 24 IOP clocks a word), or by **AutoDMA** (ADMAS):
 //!   raw 16-bit stereo streamed into the "sound data input" area (0x2000-0x27FF), 512 words (256
 //!   samples left, then 256 right) into whichever half of the double buffer isn't playing.
-//! - **STATX** (0x344): bit 7 = a DMA transfer is set up but hasn't finished (it reads 0x80
-//!   after power on, until ATTR is set without DMA), bit 10 = the last DMA finished.
+//! - **STATX** (0x344): bit 7 follows ATTR's DMA mode (set while ATTR says DMA read or write,
+//!   clear once ATTR is set without; 0x80 at power on). The BIOS's sound drivers wait for it
+//!   both ways: clear after a reset, set again once a DMA has finished.
 //! - **Interrupts by address** (IRQA, ATTR bit 6): when anything (a transfer, a voice reading its
 //!   waveform, the input area being played, the output area being written) touches the word at
 //!   IRQA, the core flags it in IRQINFO (0x7C2: bit 2 core 0, bit 3 core 1) and raises IOP
@@ -38,8 +39,7 @@ const DMA_CLOCKS_PER_WORD: u64 = 24;
 /// ATTR bits
 const ATTR_IRQ_ENABLE: u16 = 1 << 6;
 /// STATX bits
-const STATX_DMA_BUSY: u16 = 1 << 7;
-const STATX_DMA_DONE: u16 = 1 << 10;
+const STATX_DMA_MODE: u16 = 1 << 7;
 
 /// The ADPCM filters: how much of the last two samples each one adds (in 64ths).
 const FILTERS: [(i32, i32); 5] = [(0, 0), (60, 0), (115, -52), (98, -55), (122, -60)];
@@ -118,7 +118,7 @@ impl Core {
             regs: vec![0; 0x200],
             voices: [Voice::default(); 24],
             attr: 0,
-            statx: STATX_DMA_BUSY,
+            statx: STATX_DMA_MODE,
             tsa: 0,
             irqa: 0x800,
             admas: 0,
@@ -280,12 +280,8 @@ impl Spu2 {
             }
             0x19A => {
                 let k = &mut self.cores[c];
-                let was = k.attr;
                 k.attr = v;
-                let dma_mode = (v >> 4) & 3;
-                // no DMA set up (and none finished): not busy; DMA newly set up: busy
-                if dma_mode == 0 && k.statx & STATX_DMA_DONE == 0 { k.statx &= !STATX_DMA_BUSY; }
-                else if (was >> 4) & 3 == 0 && dma_mode != 0 { k.statx |= STATX_DMA_BUSY; }
+                if (v >> 4) & 3 != 0 { k.statx |= STATX_DMA_MODE; } else { k.statx &= !STATX_DMA_MODE; }
                 if v & ATTR_IRQ_ENABLE == 0 { self.irq_info &= !(4 << c); }
             }
             0x19C => self.cores[c].irqa = hi(self.cores[c].irqa),
@@ -329,8 +325,6 @@ impl Spu2 {
     /// channel's address ending at `end_madr`.
     pub fn dma_write(&mut self, core: usize, words: Vec<u16>, end_madr: u32) {
         let k = &mut self.cores[core];
-        k.statx &= !STATX_DMA_BUSY;
-        k.statx |= STATX_DMA_DONE;
         if k.admas & (1 << core) != 0 {
             k.adma_queue.extend(words);
             k.adma_madr = Some(end_madr);
@@ -356,8 +350,6 @@ impl Spu2 {
         // reading leaves the address 0x20 past the end
         self.touch_range(start, count as u32 + 0x20);
         let k = &mut self.cores[core];
-        k.statx &= !STATX_DMA_BUSY;
-        k.statx |= STATX_DMA_DONE;
         k.tsa = (start + count as u32) & (RAM_WORDS as u32 - 1);
         k.dma = Dma { left: Some((count as u64 * DMA_CLOCKS_PER_WORD).max(1)), end_madr };
         out
@@ -567,7 +559,7 @@ mod tests {
     const CORE1: u32 = 0x400;
 
     #[test]
-    fn statx_is_busy_until_attr_is_set_without_dma() {
+    fn statx_follows_attrs_dma_mode() {
         let mut s = Spu2::new();
         assert_eq!(s.read16(0x344), 0x80, "power on");
         s.write16(0x19A, 0x8000);
@@ -575,7 +567,8 @@ mod tests {
         s.write16(0x19A, 0x8020); // DMA write mode
         assert_eq!(s.read16(0x344), 0x80);
         s.dma_write(0, vec![1, 2, 3, 4], 0x1000);
-        assert_eq!(s.read16(0x344), 0x400, "the DMA is done");
+        s.tick(200);
+        assert_eq!(s.read16(0x344), 0x80, "still in DMA mode after the DMA");
         assert_eq!(s.read16(CORE1 + 0x344), 0x80, "core 1 untouched");
     }
 

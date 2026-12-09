@@ -101,12 +101,12 @@ open fd = -6
    SIF0 and the EE jumps to it. OSDSYS asks the IOP to reboot with its own set of modules
    (sound, pads, the disc drive...), which it does.
 5. OSDSYS reads about 2 MB of files from the ROM through the IOP's file server (fonts, sounds,
-   textures, icons, the time zone list), sets up sound, and looks for the DVD player ROM (rom1),
+   textures, icons, the time zone list), sets up sound (sending its boot sounds to the SPU2), and looks for the DVD player ROM (rom1),
    which isn't there.
-6. After about 215 million EE instructions (0.7 seconds of PS2 time) it starts its boot
+6. After about 270 million EE instructions (0.9 seconds of PS2 time) it starts its boot
    animation: VU0 "macro mode" maths (COP2), 7 microprograms uploaded to VU1 through VIF1 (MPG)
    and started there, and every frame sent to the GS through the GIF, mostly as VIF1 DIRECT
-   packets over DMA channel 1 (about 1.9 million quadwords and 85,000 GS packets by 1 billion
+   packets over DMA channel 1 (about 1.8 million quadwords and 80,000 GS packets by 1 billion
    instructions). Between frames the EE sits in the kernel's idle loop waiting for VBLANK.
    It keeps going like that for as long as it's left running (checked to 4 billion
    instructions): the next thing it needs is a GS to draw on.
