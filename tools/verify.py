@@ -21,7 +21,7 @@ REQUIRED = [
     ("~/.gs2/ps2autotests/tests", "unknownbrackets' ps2autotests with prebuilt ELF/IRX (tests/autotests.rs)", "https://github.com/unknownbrackets/ps2autotests into ~/.gs2/ps2autotests"),
 ]
 STRICT_ENV = {'GS2_AUTOTESTS': '1'}
-COMMANDS = ['cargo test --release']
+COMMANDS = ['cargo test --release --no-fail-fast']
 
 import glob, os, subprocess, sys
 
@@ -73,7 +73,7 @@ def main(argv):
     env.setdefault("CARGO_BUILD_JOBS", "4")   # quiet mode (emu-resume/RULES.md)
     env.setdefault("RUST_TEST_THREADS", "2")
     failed = []
-    for cmd in COMMANDS:
+    for cmd in COMMANDS:  # each one runs even if an earlier one failed, so one run reports every suite
         print(f"\nverify: running {cmd}", flush=True)
         if subprocess.run(cmd, shell=True, cwd=ROOT, env=env).returncode != 0:
             failed.append(cmd)
