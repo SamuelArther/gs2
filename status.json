@@ -7,17 +7,17 @@
   "suites": [
     {
       "name": "Unit tests",
-      "expected": 249,
-      "executed": 249,
-      "pass": 249,
+      "expected": 232,
+      "executed": 232,
+      "pass": 232,
       "fail": 0,
       "skip": 0,
       "missing": 0,
-      "commit": "f3e8f50",
+      "commit": "896a308",
       "date": "2026-12-09",
       "command": "python tools/verify.py (clean worktree)",
       "where": "local",
-      "note": ""
+      "note": "was 249: the clean-room IOP rewrite replaced the old CDVD/SPU2/SIO2/memory card tests with new ones"
     },
     {
       "name": "ps2autotests",
@@ -27,7 +27,7 @@
       "fail": 1,
       "skip": 0,
       "missing": 0,
-      "commit": "f3e8f50",
+      "commit": "896a308",
       "date": "2026-12-09",
       "command": "python tools/verify.py (clean worktree)",
       "where": "local",
