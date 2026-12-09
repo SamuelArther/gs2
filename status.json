@@ -7,18 +7,30 @@
   "suites": [
     {
       "name": "Unit tests",
+      "expected": 247,
+      "executed": 247,
       "pass": 247,
       "fail": 0,
       "skip": 0,
-      "total": 247,
-      "note": "cargo test --lib"
+      "missing": 0,
+      "commit": "8020939",
+      "date": "2026-12-09",
+      "command": "cargo test --release --lib",
+      "where": "local",
+      "note": ""
     },
     {
       "name": "ps2autotests",
+      "expected": 78,
+      "executed": 78,
       "pass": 77,
       "fail": 1,
       "skip": 0,
-      "total": 78,
+      "missing": 0,
+      "commit": "8020939",
+      "date": "2026-12-09",
+      "command": "GS2_AUTOTESTS=1 cargo test --release --test autotests -- --nocapture",
+      "where": "local",
       "note": "vu/lower/efu still open"
     }
   ]
