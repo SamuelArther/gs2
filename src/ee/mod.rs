@@ -69,6 +69,7 @@ pub enum Exception {
     Syscall = 8,
     Break = 9,
     Overflow = 12,
+    Trap = 13,
 }
 
 /// What a memory access is for (TLB exceptions differ).
@@ -465,6 +466,8 @@ impl Ee {
                 None => self.exception(Exception::Overflow),
             },
             0x2F => self.set(rd, a.wrapping_sub(b)),
+            // TGE / TGEU / TLT / TLTU / TEQ / TNE: a trap exception when the 64-bit compare holds
+            f @ 0x30..=0x36 if f != 0x35 => if trap(f - 0x30, a, b) { self.exception(Exception::Trap) },
             0x38 => self.set(rd, b << sa),
             0x3A => self.set(rd, b >> sa),
             0x3B => self.set(rd, ((b as i64) >> sa) as u64),
@@ -493,6 +496,9 @@ impl Ee {
             // MTSAB / MTSAH: set the shift amount in bytes / halfwords
             0x18 => self.sa = (a as u32 ^ i) & 0xF,
             0x19 => self.sa = ((a as u32 ^ i) & 0x7) * 2,
+            // TGEI / TGEIU / TLTI / TLTIU / TEQI / TNEI: the same traps against the sign-extended
+            // immediate (the unsigned ones compare it as unsigned too)
+            f @ 0x08..=0x0E if f != 0x0D => if trap(f - 0x08, a as u64, off as i32 as i64 as u64) { self.exception(Exception::Trap) },
             f => return self.unknown(i, format!("REGIMM {f:#04x}")),
         }
         Ok(())
@@ -614,4 +620,16 @@ pub fn div32(n: u32, d: u32) -> (u32, u32) {
 /// Unsigned 32-bit divide; dividing by 0 gives 0xFFFF_FFFF remainder = the number.
 pub fn divu32(n: u32, d: u32) -> (u32, u32) {
     if d == 0 { (u32::MAX, n) } else { (n / d, n % d) }
+}
+
+/// The trap compares, by their place in the TGE, TGEU, TLT, TLTU, TEQ, (none), TNE order.
+fn trap(kind: u32, a: u64, b: u64) -> bool {
+    match kind {
+        0 => a as i64 >= b as i64,
+        1 => a >= b,
+        2 => (a as i64) < b as i64,
+        3 => a < b,
+        4 => a == b,
+        _ => a != b,
+    }
 }

@@ -995,3 +995,31 @@ fn pmaddw_adds_word_products_to_hi_lo() {
     assert_eq!(t.ee.lo as u64, 0xFFFF_FFFF_9ABC_DEF1);
     assert_eq!(t.ee.hi as u64, 0xFFFF_FFFF_89AB_CDEF);
 }
+
+#[test]
+fn traps_fire_only_when_their_compare_holds() {
+    // (funct or REGIMM code, rs value, rt value or immediate, traps?)
+    let special = [
+        (0x34, 5u64, 5u64, true), (0x34, 5, 6, false), // TEQ (libgcc's divide-by-zero check)
+        (0x36, 5, 6, true), (0x36, 5, 5, false),      // TNE
+        (0x30, -1i64 as u64, 0, false), (0x31, -1i64 as u64, 0, true), // TGE signed / TGEU
+        (0x32, -1i64 as u64, 0, true), (0x33, -1i64 as u64, 0, false), // TLT signed / TLTU
+    ];
+    for (f, a, b, traps) in special {
+        let mut t = T::new(&[r_op(f, 1, 2, 0, 0)]);
+        t.ee.cop0.regs[STATUS] = 0;
+        t.ee.gpr[1] = a as u128;
+        t.ee.gpr[2] = b as u128;
+        t.step(1);
+        assert_eq!(t.ee.pc == 0x8000_0180, traps, "funct {f:#x} {a:#x} {b:#x}");
+        if traps { assert_eq!((t.ee.cop0.regs[CAUSE] >> 2) & 31, 13); assert_eq!(t.ee.cop0.regs[EPC], CODE); }
+    }
+    // TEQI r1, -1 / TNEI / TLTIU with -1 as a huge unsigned number
+    for (code, a, imm, traps) in [(0x0C, -1i64 as u64, -1, true), (0x0E, 7, 7, false), (0x0B, 5, -1, true), (0x0A, 5, -1, false)] {
+        let mut t = T::new(&[i_op(0x01, 1, code, imm)]);
+        t.ee.cop0.regs[STATUS] = 0;
+        t.ee.gpr[1] = a as u128;
+        t.step(1);
+        assert_eq!(t.ee.pc == 0x8000_0180, traps, "regimm {code:#x} {a:#x} {imm}");
+    }
+}
