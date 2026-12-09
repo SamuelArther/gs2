@@ -549,7 +549,7 @@ fn fpu_adds_compares_and_branches() {
 fn fpu_divide_by_zero_gives_the_biggest_float() {
     let mut t = T::new(&[lui(1, 0xBF80), mtc1(1, 1), fpu_s(0x03, 0, 1, 2), mfc1(2, 2)]);
     t.step(4);
-    assert_eq!(t.r(2), sext32(0xFF7F_FFFF), "-1 / 0 = minus the biggest float, not -infinity");
+    assert_eq!(t.r(2), sext32(0xFFFF_FFFF), "-1 / 0 = minus the biggest float (exponent 255 is a number), not -infinity");
 }
 
 #[test]
