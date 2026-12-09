@@ -75,7 +75,7 @@ fn main() {
         sif.msflg, sif.smflg, sif.mscom, sif.smcom, sif.words_to_iop, sif.words_to_ee);
     let d = &ps2.bus.iop_io.dma;
     println!("[gs2] SIF DMA: EE ch5 CHCR={:#x} ch6 CHCR={:#x} TADR={:#x}, IOP ch9 CHCR={:#x} ch10 CHCR={:#x}, FIFOs {} / {} words waiting",
-        sif.ee5.chcr, sif.ee6.chcr, sif.ee6.tadr, d.chcr[9], d.chcr[10], sif.fifo0.len(), sif.fifo1.len());
+        ps2.bus.dmac.ch[5].chcr, ps2.bus.dmac.ch[6].chcr, ps2.bus.dmac.ch[6].tadr, d.chcr[9], d.chcr[10], sif.fifo0.len(), sif.fifo1.len());
     println!("[gs2] IOP DMA: DPCR={:#x} DPCR2={:#x} DICR={:#x} DICR2={:#x} DMACEN={:#x} DMACINTEN={:#x}, I_STAT={:#x} I_MASK={:#x} I_CTRL={}, SR={:#x}",
         d.dpcr, d.dpcr2, d.dicr, d.dicr2, d.dmacen, d.dmacinten, ps2.bus.iop_io.i_stat, ps2.bus.iop_io.i_mask, ps2.bus.iop_io.i_ctrl, ps2.iop.sr);
     if !sif.flag_log.is_empty() {

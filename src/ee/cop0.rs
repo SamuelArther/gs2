@@ -94,10 +94,23 @@ impl Cop0 {
 }
 
 impl Ee {
-    pub(super) fn cop0_op(&mut self, i: u32, _bus: &mut Bus) -> Result<(), Stop> {
+    pub(super) fn cop0_op(&mut self, i: u32, bus: &mut Bus) -> Result<(), Stop> {
         let rt = ((i >> 16) & 31) as usize;
         let rd = ((i >> 11) & 31) as usize;
         match (i >> 21) & 31 {
+            // BC0F / BC0T / BC0FL / BC0TL: branch on CPCOND0, which the DMAC drives (true when
+            // every channel picked in D_PCR has finished)
+            0x08 => {
+                let off = i as u16 as i16 as i32 as u32;
+                let cond = bus.dmac.cpcond0();
+                match rt {
+                    0 => self.branch(!cond, off),
+                    1 => self.branch(cond, off),
+                    2 => self.branch_likely(!cond, off),
+                    3 => self.branch_likely(cond, off),
+                    _ => return self.unknown(i, "BC0 with an unknown condition"),
+                }
+            }
             // MFC0 / MTC0: copy a COP0 register to/from a normal register
             0x00 => self.set(rt, sext32(self.cop0.regs[rd])),
             0x04 => self.cop0.write(rd, self.r(rt) as u32),

@@ -39,7 +39,7 @@
 //!    EE DMAtag bits: 0-15 = quadwords, 28-30 = what to do next (ID), 31 = interrupt,
 //!    32-62 = address, 63 = the address is in the scratchpad.
 //!
-//!    The EE side moves everything in quadwords (4 words), so the EE DMAtag that SIF0 sends is
+//!    The EE side (its DMAC, `dmac.rs`) moves everything in quadwords (4 words), so the EE DMAtag that SIF0 sends is
 //!    padded out to a quadword in the FIFO and the EE's channel 5 takes all 4 words as its tag.
 //!    (The real FIFO's insides can't be seen by software, so how the padding is done doesn't
 //!    change anything a program can see.)
@@ -51,12 +51,7 @@ use crate::iop::io::CHCR_START;
 use std::collections::VecDeque;
 
 /// How many 32-bit words fit in each FIFO before the sending side has to wait.
-const FIFO_WORDS: usize = 128;
-
-/// EE DMA CHCR bits
-const EE_STR: u32 = 1 << 8; // the channel is running
-const EE_TTE: u32 = 1 << 6; // send the tag's top half before the data
-const EE_TIE: u32 = 1 << 7; // a tag with its interrupt bit set stops the chain
+pub(crate) const FIFO_WORDS: usize = 128;
 
 /// Where a channel is in its transfer.
 #[derive(Default, Clone, Copy, Debug)]
@@ -69,8 +64,6 @@ pub struct Progress {
     irq: bool,
     /// the current block is the last one
     last: bool,
-    /// the address is in the EE's scratchpad (EE side only)
-    spr: bool,
     /// how many of the last `remaining` words are only padding (IOP side only, see `padded`)
     pad: u32,
 }
@@ -81,17 +74,6 @@ pub struct Progress {
 fn padded(words: u32) -> (u32, u32) {
     let pad = words.wrapping_neg() & 3;
     (words + pad, pad)
-}
-
-/// One EE DMA channel's registers (channels 5 and 6 here; 0-2 in `dmac.rs`).
-#[derive(Default, Clone, Copy, Debug)]
-pub struct EeChannel {
-    pub chcr: u32,
-    pub madr: u32,
-    pub qwc: u32,
-    pub tadr: u32,
-    pub asr: [u32; 2],
-    pub sadr: u32,
 }
 
 #[derive(Default)]
@@ -106,11 +88,6 @@ pub struct Sif {
     /// SIF0 (IOP to EE) and SIF1 (EE to IOP) FIFOs
     pub fifo0: VecDeque<u32>,
     pub fifo1: VecDeque<u32>,
-    /// EE channels 5 (SIF0) and 6 (SIF1)
-    pub ee5: EeChannel,
-    pub ee6: EeChannel,
-    ee5_at: Progress,
-    ee6_at: Progress,
     iop9_at: Progress,
     iop10_at: Progress,
     /// how many words went each way (for the report at the end)
@@ -136,13 +113,11 @@ impl Sif {
 
     /// Does this EE address belong to the SIF?
     pub fn ee_owns(addr: u32) -> bool {
-        matches!(addr, 0x1000_C000..=0x1000_C0FF | 0x1000_C400..=0x1000_C4FF | 0x1000_F200..=0x1000_F26F)
+        matches!(addr, 0x1000_F200..=0x1000_F26F)
     }
 
     pub fn ee_read(&mut self, addr: u32) -> u32 {
         match addr {
-            0x1000_C000..=0x1000_C0FF => ee_chan_read(&self.ee5, addr),
-            0x1000_C400..=0x1000_C4FF => ee_chan_read(&self.ee6, addr),
             0x1000_F200 => self.mscom,
             0x1000_F210 => self.smcom,
             0x1000_F220 => self.msflg,
@@ -156,12 +131,6 @@ impl Sif {
 
     pub fn ee_write(&mut self, addr: u32, value: u32) {
         match addr {
-            0x1000_C000..=0x1000_C0FF => {
-                if ee_chan_write(&mut self.ee5, addr, value) { self.ee5_at = Progress::default(); }
-            }
-            0x1000_C400..=0x1000_C4FF => {
-                if ee_chan_write(&mut self.ee6, addr, value) { self.ee6_at = Progress::default(); }
-            }
             0x1000_F200 => { self.mscom = value; self.note(true, addr, value); }
             0x1000_F220 => { self.msflg |= value; self.note(true, addr, self.msflg); }
             0x1000_F230 => { self.smflg &= !value; self.note(true, addr, self.smflg); }
@@ -198,38 +167,6 @@ impl Sif {
     }
 }
 
-pub(crate) fn ee_chan_read(c: &EeChannel, addr: u32) -> u32 {
-    match addr & 0xFF {
-        0x00 => c.chcr,
-        0x10 => c.madr,
-        0x20 => c.qwc,
-        0x30 => c.tadr,
-        0x40 => c.asr[0],
-        0x50 => c.asr[1],
-        0x80 => c.sadr,
-        _ => 0,
-    }
-}
-
-/// Write an EE channel register. Says whether that started the channel.
-pub(crate) fn ee_chan_write(c: &mut EeChannel, addr: u32, value: u32) -> bool {
-    match addr & 0xFF {
-        0x00 => {
-            let started = value & EE_STR != 0 && c.chcr & EE_STR == 0;
-            c.chcr = value;
-            return started;
-        }
-        0x10 => c.madr = value & 0x7FFF_FFF0 | (value & 0x8000_0000),
-        0x20 => c.qwc = value & 0xFFFF,
-        0x30 => c.tadr = value & 0x7FFF_FFF0 | (value & 0x8000_0000),
-        0x40 => c.asr[0] = value,
-        0x50 => c.asr[1] = value,
-        0x80 => c.sadr = value & 0x3FF0,
-        _ => {}
-    }
-    false
-}
-
 // ---- moving the data ------------------------------------------------------------------------
 
 impl Bus {
@@ -239,7 +176,7 @@ impl Bus {
         u32::from_le_bytes(m[a..a + 4].try_into().unwrap())
     }
 
-    fn ee_mem_write32(&mut self, addr: u32, spr: bool, v: u32) {
+    pub(crate) fn ee_mem_write32(&mut self, addr: u32, spr: bool, v: u32) {
         let m: &mut [u8] = if spr { &mut self.scratch } else { &mut self.ram };
         let a = (addr as usize) & (m.len() - 1) & !3;
         m[a..a + 4].copy_from_slice(&v.to_le_bytes());
@@ -255,112 +192,15 @@ impl Bus {
         self.iop_ram[a..a + 4].copy_from_slice(&v.to_le_bytes());
     }
 
-    /// Is the SIF doing anything at all right now?
-    fn sif_busy(&self) -> bool {
-        let d = &self.iop_io.dma;
-        self.sif.ee5.chcr & EE_STR != 0
-            || self.sif.ee6.chcr & EE_STR != 0
-            || d.chcr[9] & CHCR_START != 0
-            || d.chcr[10] & CHCR_START != 0
-    }
-
-    /// Move as much data through the SIF as both sides allow right now.
+    /// The IOP's side of the SIF: move as much data as its channels 9 and 10 can right now.
+    /// (The EE's side, channels 5 and 6, is run by the EE's DMAC: see `dmac.rs`.)
     pub fn run_sif(&mut self) {
-        if !self.sif_busy() { return; }
+        let d = &self.iop_io.dma;
+        if d.chcr[9] & CHCR_START == 0 && d.chcr[10] & CHCR_START == 0 { return; }
         loop {
-            let moved = self.sif1_ee_send() | self.sif1_iop_receive() | self.sif0_iop_send() | self.sif0_ee_receive();
+            let moved = self.sif1_iop_receive() | self.sif0_iop_send();
             if !moved { break; }
         }
-    }
-
-    // SIF1, the EE's side: EE channel 6 follows its tag list and pushes into the FIFO.
-    fn sif1_ee_send(&mut self) -> bool {
-        if self.sif.ee6.chcr & EE_STR == 0 || !self.io.dmac_on() { return false; }
-        let mut moved = false;
-        loop {
-            let mut at = self.sif.ee6_at;
-            if at.remaining == 0 {
-                if at.last {
-                    self.sif.ee6.chcr &= !EE_STR;
-                    self.io.dmac_stat |= 1 << 6;
-                    return true;
-                }
-                let c = self.sif.ee6;
-                if c.chcr & 0xC == 0 {
-                    // normal mode: one block of QWC quadwords from MADR
-                    at = Progress { remaining: c.qwc * 4, addr: c.madr, last: true, irq: false, spr: c.madr >> 31 != 0, pad: 0 };
-                } else {
-                    // chain mode: read the next tag
-                    if self.sif.fifo1.len() + 4 > FIFO_WORDS { return moved; }
-                    let tspr = c.tadr >> 31 != 0;
-                    let lo = self.ee_mem_read32(c.tadr, tspr);
-                    let hi = self.ee_mem_read32(c.tadr + 4, tspr);
-                    if c.chcr & EE_TTE != 0 {
-                        for i in 0..4 {
-                            let w = self.ee_mem_read32(c.tadr + 4 * i, tspr);
-                            self.sif.fifo1.push_back(w);
-                        }
-                    }
-                    at = self.ee_source_tag(lo, hi);
-                }
-                self.sif.ee6.madr = at.addr;
-                self.sif.ee6.qwc = at.remaining / 4;
-                moved = true;
-            }
-            while at.remaining > 0 && self.sif.fifo1.len() < FIFO_WORDS {
-                let w = self.ee_mem_read32(at.addr, at.spr);
-                self.sif.fifo1.push_back(w);
-                at.addr = at.addr.wrapping_add(4);
-                at.remaining -= 1;
-                self.sif.words_to_iop += 1;
-                moved = true;
-            }
-            self.sif.ee6.madr = at.addr;
-            self.sif.ee6.qwc = at.remaining.div_ceil(4);
-            self.sif.ee6_at = at;
-            if at.remaining > 0 { return moved; }
-        }
-    }
-
-    /// Follow an EE "source chain" tag (EE memory to a device) and say what block to send.
-    fn ee_source_tag(&mut self, lo: u32, hi: u32) -> Progress {
-        let c = &mut self.sif.ee6;
-        let qwc = lo & 0xFFFF;
-        let id = (lo >> 28) & 7;
-        let irq = lo >> 31 != 0;
-        let addr = hi & 0x7FFF_FFF0;
-        let spr = hi >> 31 != 0;
-        c.chcr = (c.chcr & 0xFFFF) | (lo & 0xFFFF_0000);
-        let after_tag = c.tadr.wrapping_add(16);
-        let after_data = after_tag.wrapping_add(qwc * 16);
-        let tag_spr = c.tadr & 0x8000_0000;
-        let asp = (c.chcr >> 4) & 3;
-        // where the data is, and whether this is the end
-        let (data, data_spr, mut last) = match id {
-            0 => { c.tadr = after_tag; (addr, spr, true) }  // refe: data elsewhere, then stop
-            1 => { c.tadr = after_data; (after_tag, tag_spr != 0, false) } // cnt: data follows the tag
-            2 => { c.tadr = addr | (hi & 0x8000_0000); (after_tag, tag_spr != 0, false) } // next
-            3 | 4 => { c.tadr = after_tag; (addr, spr, false) } // ref / refs: data elsewhere
-            5 => {
-                // call: remember where to come back to, go to the tag at ADDR
-                if asp < 2 { c.asr[asp as usize] = after_data; }
-                c.chcr = (c.chcr & !0x30) | ((asp + 1).min(2) << 4);
-                c.tadr = addr | (hi & 0x8000_0000);
-                (after_tag, tag_spr != 0, false)
-            }
-            6 => {
-                // ret: come back to the remembered tag, or stop if there isn't one
-                let last = asp == 0;
-                if asp > 0 {
-                    c.tadr = c.asr[(asp - 1) as usize];
-                    c.chcr = (c.chcr & !0x30) | ((asp - 1) << 4);
-                }
-                (after_tag, tag_spr != 0, last)
-            }
-            _ => (after_tag, tag_spr != 0, true), // end: data follows the tag, then stop
-        };
-        if irq && c.chcr & EE_TIE != 0 { last = true; }
-        Progress { remaining: qwc * 4, addr: data, irq, last, spr: data_spr, pad: 0 }
     }
 
     // SIF1, the IOP's side: IOP channel 10 reads tags and data out of the FIFO.
@@ -377,7 +217,7 @@ impl Bus {
                 let w1 = self.sif.fifo1.pop_front().unwrap();
                 for _ in 2..tag_words { self.sif.fifo1.pop_front(); }
                 let (remaining, pad) = padded(w1 & 0x00FF_FFFF);
-                at = Progress { addr: w0 & 0x00FF_FFFF, remaining, pad, irq: w0 & (1 << 30) != 0, last: w0 >> 31 != 0, spr: false };
+                at = Progress { addr: w0 & 0x00FF_FFFF, remaining, pad, irq: w0 & (1 << 30) != 0, last: w0 >> 31 != 0 };
                 self.iop_io.dma.madr[10] = at.addr;
                 moved = true;
             }
@@ -424,7 +264,7 @@ impl Bus {
                     self.iop_io.dma.tadr[9] = tadr + 8;
                 }
                 let (remaining, pad) = padded(w1 & 0x00FF_FFFF);
-                at = Progress { addr: w0 & 0x00FF_FFFF, remaining, pad, irq: w0 & (1 << 30) != 0, last: w0 >> 31 != 0, spr: false };
+                at = Progress { addr: w0 & 0x00FF_FFFF, remaining, pad, irq: w0 & (1 << 30) != 0, last: w0 >> 31 != 0 };
                 self.iop_io.dma.madr[9] = at.addr;
                 moved = true;
             }
@@ -449,52 +289,6 @@ impl Bus {
                 self.iop_io.dma_done(9);
                 return true;
             }
-        }
-    }
-
-    // SIF0, the EE's side: EE channel 5 reads DMAtags and data out of the FIFO.
-    fn sif0_ee_receive(&mut self) -> bool {
-        if self.sif.ee5.chcr & EE_STR == 0 || !self.io.dmac_on() { return false; }
-        let mut moved = false;
-        loop {
-            let mut at = self.sif.ee5_at;
-            if at.remaining == 0 {
-                if at.last {
-                    self.sif.ee5.chcr &= !EE_STR;
-                    self.io.dmac_stat |= 1 << 5;
-                    self.sif.ee5_at = Progress::default();
-                    return true;
-                }
-                let c = self.sif.ee5;
-                if c.chcr & 0xC == 0 {
-                    at = Progress { remaining: c.qwc * 4, addr: c.madr, last: true, irq: false, spr: c.madr >> 31 != 0, pad: 0 };
-                } else {
-                    // chain mode: the DMAtag comes through the FIFO as a quadword (only the bottom
-                    // half means anything), and says where the data goes
-                    if self.sif.fifo0.len() < 4 { return moved; }
-                    let lo = self.sif.fifo0.pop_front().unwrap();
-                    let hi = self.sif.fifo0.pop_front().unwrap();
-                    self.sif.fifo0.drain(..2);
-                    let id = (lo >> 28) & 7;
-                    let irq = lo >> 31 != 0;
-                    let c = &mut self.sif.ee5;
-                    c.chcr = (c.chcr & 0xFFFF) | (lo & 0xFFFF_0000);
-                    let last = id == 7 || (irq && c.chcr & EE_TIE != 0);
-                    at = Progress { remaining: (lo & 0xFFFF) * 4, addr: hi & 0x7FFF_FFF0, irq, last, spr: hi >> 31 != 0, pad: 0 };
-                }
-                moved = true;
-            }
-            while at.remaining > 0 {
-                let Some(w) = self.sif.fifo0.pop_front() else { break };
-                self.ee_mem_write32(at.addr, at.spr, w);
-                at.addr = at.addr.wrapping_add(4);
-                at.remaining -= 1;
-                moved = true;
-            }
-            self.sif.ee5.madr = at.addr;
-            self.sif.ee5.qwc = at.remaining.div_ceil(4);
-            self.sif.ee5_at = at;
-            if at.remaining > 0 { return moved; }
         }
     }
 }
@@ -536,6 +330,11 @@ mod tests {
         assert_eq!(b.iop_read32(0xBD00_0040) & 0xF000_0102, 0xF000_0002);
     }
 
+    /// Let both DMA controllers run for a while.
+    fn run(b: &mut Bus) {
+        for _ in 0..2000 { b.run_dmac(1); b.run_sif(); }
+    }
+
     /// Switch on the DMA controllers and the SIF channels, like the BIOS does.
     fn dma_on(b: &mut Bus) {
         b.write32(0xB000_E000, 1); // D_CTRL: EE DMAC on
@@ -563,11 +362,11 @@ mod tests {
         // EE channel 6: chain mode, interrupt on tag, start
         b.write32(0xB000_C430, 0x1E800);
         b.write32(0xB000_C400, 0x184);
-        b.run_sif();
+        run(&mut b);
         for i in 0..8 { assert_eq!(b.iop_read32(0x9600 + 4 * i), 0x100 + i); }
         assert_eq!(b.iop_read32(0x9620), 0, "nothing past the 8 words");
         assert_eq!(b.read32(0xB000_C400) & 0x100, 0, "EE channel 6 finished");
-        assert_ne!(b.io.dmac_stat & (1 << 6), 0, "and said so in D_STAT");
+        assert_ne!(b.dmac.stat & (1 << 6), 0, "and said so in D_STAT");
         assert_eq!(b.iop_io.dma.chcr[10] & CHCR_START, 0, "IOP channel 10 stopped at the last tag");
         assert_ne!(b.iop_io.dma.dicr2 & (1 << 27), 0, "channel 10's interrupt flag");
         assert_ne!(b.iop_io.i_stat & (1 << 3), 0, "IOP IRQ 3 (DMA)");
@@ -589,16 +388,16 @@ mod tests {
         b.iop_write32(0x300C, 0x0010_0000);
         // EE channel 5: chain mode, start (it waits for tags to arrive)
         b.write32(0xB000_C000, 0x184);
-        b.run_sif();
+        run(&mut b);
         assert_ne!(b.read32(0xB000_C000) & 0x100, 0, "still waiting: the IOP hasn't sent anything");
         // IOP channel 9: chain, send the EE tag (bit 8), from RAM (bit 0), start
         b.iop_write32(0xBF80_152C, 0x3000);
         b.iop_write32(0xBF80_1528, 0x0100_0701);
-        b.run_sif();
+        run(&mut b);
         for i in 0..6 { assert_eq!(b.read32(0x8010_0000 + 4 * i), 0xA0 + i); }
         assert_eq!(b.read32(0x8010_0018), 0, "the block was padded out to whole quadwords");
         assert_eq!(b.read32(0xB000_C000) & 0x100, 0, "EE channel 5 finished at the end tag");
-        assert_ne!(b.io.dmac_stat & (1 << 5), 0);
+        assert_ne!(b.dmac.stat & (1 << 5), 0);
         assert_eq!(b.iop_io.dma.chcr[9] & CHCR_START, 0);
         assert_eq!(b.sif.words_to_ee, 6);
         assert!(b.sif.fifo0.is_empty());
@@ -618,7 +417,7 @@ mod tests {
         b.iop_write32(0xBF80_152C, 0x3000);
         b.iop_write32(0xBF80_1528, 0x0100_0701);
         b.write32(0xB000_C000, 0x104);
-        b.run_sif();
+        run(&mut b);
         for i in 0..words { assert_eq!(b.read32(0x8020_0000 + 4 * i), i * 3); }
         assert_eq!(b.read32(0xB000_C000) & 0x100, 0);
     }

@@ -54,7 +54,7 @@ pub struct Bus {
     /// the two vector units (their memories are in here too)
     pub vu0: Vu,
     pub vu1: Vu,
-    /// the VIFs that feed them, the GIF, and DMA channels 0-2 that feed those
+    /// the VIFs that feed them, the GIF, and the DMA controller
     pub vif0: Vif,
     pub vif1: Vif,
     pub gif: Gif,
@@ -162,10 +162,10 @@ impl Bus {
                     for i in 0..N / 4 {
                         self.ee_reg_write(p + 4 * i as u32, (value >> (32 * i)) as u32);
                     }
-                } else if Sif::ee_owns(p) {
+                } else if Sif::ee_owns(p) || Dmac::owns(p) {
                     let shift = 8 * (p & 3);
                     let mask = if N == 1 { 0xFF } else { 0xFFFF } << shift;
-                    let old = self.sif.ee_read(p & !3);
+                    let old = self.ee_reg_read(p & !3);
                     self.ee_reg_write(p & !3, (old & !mask) | ((value as u32) << shift) & mask);
                 } else {
                     self.io.write_narrow(p, value as u32, N as u32);
@@ -174,8 +174,8 @@ impl Bus {
         }
     }
 
-    /// An EE hardware register: the SIF's go to the SIF; the VIFs', the GIF's and DMA
-    /// channels 0-2's to them; the rest to `io.rs`.
+    /// An EE hardware register: the SIF's go to the SIF; the VIFs', the GIF's and the DMAC's
+    /// to them; the rest to `io.rs`.
     fn ee_reg_read(&mut self, p: u32) -> u32 {
         if let Some(value) = self.vif_gif_read(p) {
             self.io.last = Some(Access { write: false, addr: p, value });
@@ -214,7 +214,7 @@ impl Bus {
     }
 
     /// Let one EE clock cycle pass for the vector units (they run at the EE's speed), the
-    /// VIFs feeding them and the DMA channels feeding those.
+    /// VIFs feeding them and the DMA controller (at half that speed).
     /// VU0 can see VU1's registers, so it gets VU1 handed to it.
     pub fn tick_vus(&mut self) {
         if self.vu0.running {
@@ -223,12 +223,15 @@ impl Bus {
         }
         if self.vu1.running {
             self.vu1.tick(&mut None);
-            // XGKICK: VU1 sends a GS packet to the GIF
-            for at in std::mem::take(&mut self.vu1.gif_kicks) { self.gif.kick(&self.vu1.data, at); }
+        }
+        // XGKICK: VU1 sends a GS packet to the GIF (PATH1), when the GIF is free
+        while !self.vu1.gif_kicks.is_empty() && self.gif.free_for(1) {
+            let at = self.vu1.gif_kicks.remove(0);
+            self.gif.kick(&self.vu1.data, at);
         }
         if !self.vif0.fifo.is_empty() { self.vif0.run(&mut self.vu0, &mut self.gif); }
         if !self.vif1.fifo.is_empty() { self.vif1.run(&mut self.vu1, &mut self.gif); }
-        if self.dmac.waiting() { self.ee_dma_run(); }
+        self.tick_dmac();
         // a D or T bit stopping a program interrupts the EE (INTC 6 = VU0, 7 = VU1), and so
         // does a VIFcode with its interrupt bit (INTC 4 = VIF0, 5 = VIF1)
         if std::mem::take(&mut self.vu0.interrupt) { self.io.intc_stat |= 1 << 6; }
@@ -238,7 +241,7 @@ impl Bus {
     }
 
     /// The GIF's registers (0x1000_3000), the VIFs' (0x1000_3800 / 0x1000_3C00), their FIFOs
-    /// (0x1000_4000 / 0x1000_5000 / 0x1000_6000) and DMA channels 0-2.
+    /// (0x1000_4000 / 0x1000_5000 / 0x1000_6000) and the DMAC.
     fn vif_gif_read(&mut self, p: u32) -> Option<u32> {
         Some(match p {
             0x1000_3000..=0x1000_30FF => self.gif.read(p),
@@ -246,10 +249,8 @@ impl Bus {
             0x1000_3C00..=0x1000_3FFF => self.vif1.read(p, &self.vu1),
             // the FIFOs can't be read (VIF1's can, for reading back from the GS: nothing there)
             0x1000_4000..=0x1000_6FFF => 0,
-            _ => match Dmac::channel_of(p) {
-                Some(ch) => self.dmac.read(ch, p),
-                None => return None,
-            },
+            _ if Dmac::owns(p) => self.dmac.read(p),
+            _ => return None,
         })
     }
 
@@ -261,10 +262,8 @@ impl Bus {
             0x1000_4000..=0x1000_4FFF => self.vif0.fifo_write32(p, v),
             0x1000_5000..=0x1000_5FFF => self.vif1.fifo_write32(p, v),
             0x1000_6000..=0x1000_6FFF => self.gif.fifo_write32(p, v),
-            _ => match Dmac::channel_of(p) {
-                Some(ch) => { if self.dmac.write(ch, p, v) { self.ee_dma_run(); } }
-                None => return false,
-            },
+            _ if Dmac::owns(p) => self.dmac.write(p, v),
+            _ => return false,
         }
         true
     }

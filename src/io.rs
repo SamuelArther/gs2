@@ -1,8 +1,8 @@
 //! EE hardware registers (0x1000_0000 to 0x1000_FFFF) and the GS's privileged registers
 //! (0x1200_0000). Plus every address nothing is wired to.
 //!
-//! Only a few registers really *do* something yet: the interrupt controller (INTC), the
-//! timers, the DMA controller's status/enable registers, the RDRAM setup registers (MCH) and
+//! Only a few registers really *do* something here: the interrupt controller (INTC), the
+//! timers, the RDRAM setup registers (MCH) and
 //! the BIOS's debug text output. Everything else is a "stub": it remembers what was written
 //! and hands it back when read, and says so in the log (a few times per address, not forever).
 
@@ -52,9 +52,6 @@ pub struct Io {
     timers: [Timer; 4],
     /// EE cycles that haven't been turned into bus clocks yet (the bus is half the EE's speed)
     ee_cycles: u64,
-
-    pub dmac_stat: u32,
-    dmac_enable: u32,
 
     mch_ricm: u32,
     mch_drd: u32,
@@ -148,8 +145,6 @@ impl Io {
             intc_mask: 0,
             timers: [Timer::default(); 4],
             ee_cycles: 0,
-            dmac_stat: 0,
-            dmac_enable: 0x1201,
             mch_ricm: 0,
             mch_drd: 0,
             rdram_next_id: 0,
@@ -157,18 +152,8 @@ impl Io {
         }
     }
 
-    /// D_CTRL bit 0: the DMA controller is switched on.
-    pub fn dmac_on(&self) -> bool { self.stub.get(&0x1000_E000).copied().unwrap_or(0) & 1 != 0 }
-
-    /// D_ENABLE bit 16: every DMA channel is held for now.
-    pub fn dmac_held(&self) -> bool { self.dmac_enable & 0x1_0000 != 0 }
-
     /// Interrupt line 0 into the CPU: "the interrupt controller wants attention".
     pub fn int0(&self) -> bool { self.intc_stat & self.intc_mask != 0 }
-
-    /// Interrupt line 1 into the CPU: "a DMA channel wants attention".
-    /// (D_STAT's low 10 bits say which channels finished, bits 16-25 say which ones may interrupt.)
-    pub fn int1(&self) -> bool { self.dmac_stat & (self.dmac_stat >> 16) & 0x3FF != 0 }
 
     fn log(&mut self, what: &str, addr: u32, value: Option<u32>) {
         let n = self.touches.entry(addr).or_insert(0);
@@ -189,12 +174,10 @@ impl Io {
     pub fn read32(&mut self, addr: u32) -> u32 {
         let value = match addr {
             0x1000_0000..=0x1000_1FFF => self.timer_read(addr),
-            0x1000_E010 => self.dmac_stat,
             0x1000_F000 => self.intc_stat,
             0x1000_F010 => self.intc_mask,
             0x1000_F440 => self.mch_read(),
             0x1000_F430 => self.mch_ricm,
-            0x1000_F520 => self.dmac_enable,
             _ => {
                 let v = self.stub.get(&addr).copied().unwrap_or(0);
                 self.log("read  stub", addr, Some(v));
@@ -210,11 +193,6 @@ impl Io {
         self.last = Some(Access { write: true, addr, value });
         match addr {
             0x1000_0000..=0x1000_1FFF => self.timer_write(addr, value),
-            // D_STAT: writing 1 to a low "done" bit clears it, writing 1 to a mask bit flips it
-            0x1000_E010 => {
-                self.dmac_stat &= !(value & 0xFFFF);
-                self.dmac_stat ^= value & 0xFFFF_0000;
-            }
             // INTC_STAT: writing 1 clears that bit. INTC_MASK: writing 1 flips that bit.
             0x1000_F000 => self.intc_stat &= !value,
             0x1000_F010 => self.intc_mask = (self.intc_mask ^ value) & 0x7FFF,
@@ -225,8 +203,6 @@ impl Io {
             0x1000_F410 => { self.stub.insert(addr, value & !0x8000_0000); }
             0x1000_F430 => self.mch_write(value),
             0x1000_F440 => self.mch_drd = value,
-            // D_ENABLEW is written, D_ENABLER reads it back
-            0x1000_F590 => self.dmac_enable = value,
             _ => {
                 self.log("write stub", addr, Some(value));
                 self.last_stub = Some(Access { write: true, addr, value });

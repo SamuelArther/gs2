@@ -161,7 +161,7 @@ impl Ee {
         self.cop0.tick();
         // Interrupts: the INTC is wired to interrupt line 0, the DMAC to line 1.
         // (Never right before a delay slot: the branch and its slot go together.)
-        self.cop0.set_interrupt_lines(bus.io.int0(), bus.io.int1());
+        self.cop0.set_interrupt_lines(bus.io.int0(), bus.dmac.int1());
         if !self.branched && self.cop0.interrupt_pending() {
             self.cur_pc = self.pc;
             self.in_delay = false;

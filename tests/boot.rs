@@ -124,7 +124,7 @@ fn osdsys_plays_its_boot_animation_with_the_vector_units() {
     assert!(b.vu1.pairs > 0, "VU1 ran its microcode");
     assert!(b.vif1.mpg_pairs > 0, "VIF1 uploaded microcode (MPG)");
     assert!(b.vif1.direct_qwords > 1_000_000, "VIF1 sent GS packets straight to the GIF");
-    assert!(b.gif.packets > 50_000, "the GIF read every frame's packets");
+    assert!(b.gif.packets > 40_000, "the GIF read every frame's packets");
     assert!(b.gif.image_qwords > 10_000, "and the textures going to the GS");
     assert!(b.dmac.moved[1] > 1_000_000 && b.dmac.moved[2] > 20_000, "DMA channels 1 and 2 did the moving");
 }

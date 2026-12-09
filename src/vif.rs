@@ -73,12 +73,16 @@ pub struct Vif {
     pub interrupt: bool,
     /// the VIF is waiting for its VU to finish
     waiting_for_vu: bool,
+    /// VIF1 is waiting for the GIF (DIRECT, FLUSH, FLUSHA, MSCALF)
+    waiting_for_gif: bool,
     /// counts, for reports and tests
     pub commands: u64,
     pub unpacked: u64,
     pub mpg_pairs: u64,
     pub direct_qwords: u64,
     pub programs_started: u64,
+    /// the last VIFcodes run, oldest first (for debugging reports)
+    pub recent: VecDeque<u32>,
     /// VIFcodes GS2 didn't understand (logged once each)
     pub unknown: Vec<u32>,
 }
@@ -114,14 +118,19 @@ impl Vif {
             mrk: false,
             interrupt: false,
             waiting_for_vu: false,
+            waiting_for_gif: false,
             commands: 0,
             unpacked: 0,
             mpg_pairs: 0,
             direct_qwords: 0,
             programs_started: 0,
             unknown: Vec::new(),
+            recent: VecDeque::new(),
         }
     }
+
+    /// Is the VIF stuck waiting (for its VU), so that the FIFO only fills up?
+    pub fn blocked(&self) -> bool { self.waiting_for_vu || self.waiting_for_gif }
 
     /// Add a whole quadword to the FIFO (from DMA, or a 128-bit write).
     pub fn push_qword(&mut self, words: [u32; 4]) { self.fifo.extend(words); }
@@ -179,11 +188,12 @@ impl Vif {
     }
 
     /// STAT: bits 0-1 = what it's doing (0 idle, 1 waiting for data, 2 decoding), bit 2 = VEW
-    /// (waiting for the VU), bit 6 = MRK, bit 7 = DBF, bits 24-28 = quadwords in the FIFO.
+    /// (waiting for the VU), bit 3 = VGW (waiting for the GIF), bit 6 = MRK, bit 7 = DBF,
+    /// bits 24-28 = quadwords in the FIFO.
     fn stat(&self, vu: &Vu) -> u32 {
         let vps = if self.fifo.is_empty() { 0 } else if self.waiting_for_vu { 2 } else { 1 };
         let fqc = (self.fifo.len() as u32 / 4).min(if self.id == 0 { 8 } else { 16 });
-        vps | (((self.waiting_for_vu && vu.running) as u32) << 2) | ((self.mrk as u32) << 6)
+        vps | (((self.waiting_for_vu && vu.running) as u32) << 2) | ((self.waiting_for_gif as u32) << 3) | ((self.mrk as u32) << 6)
             | ((self.dbf as u32) << 7) | ((self.interrupt as u32) << 11) | (fqc << 24)
     }
 
@@ -196,7 +206,10 @@ impl Vif {
                 Step::Done => {
                     self.code = code;
                     self.commands += 1;
+                    if self.recent.len() == 64 { self.recent.pop_front(); }
+                    self.recent.push_back(code);
                     self.waiting_for_vu = false;
+                    self.waiting_for_gif = false;
                     if code & 0x8000_0000 != 0 { self.interrupt = true; }
                 }
                 Step::Wait => return,
@@ -218,6 +231,13 @@ impl Vif {
         vu.running
     }
 
+    /// FLUSH / MSCALF wait for PATH1 and PATH2 to be done with the GIF, FLUSHA for every path.
+    fn wait_for_gif(&mut self, vu: &Vu, gif: &Gif, all: bool) -> bool {
+        let busy = !vu.gif_kicks.is_empty() || matches!(gif.owner, 1 | 2) || (all && gif.owner != 0);
+        self.waiting_for_gif = busy;
+        busy
+    }
+
     fn command(&mut self, code: u32, vu: &mut Vu, gif: &mut Gif) -> Step {
         let imm = code & 0xFFFF;
         let num = (code >> 16) & 0xFF;
@@ -230,11 +250,14 @@ impl Vif {
             0x03 if vif1 => self.base = imm & 0x3FF,
             0x04 => self.itops = imm & 0x3FF,
             0x05 => self.mode = imm & 3,
-            0x06 if vif1 => {} // MSKPATH3: GS2's GIF has no paths to hold yet
+            0x06 if vif1 => gif.path3_masked = imm & 0x8000 != 0,
             0x07 => { self.mark = imm; self.mrk = true; }
-            0x10 | 0x11 | 0x13 => if self.wait_for_vu(vu) { return Step::Wait },
+            0x10 => if self.wait_for_vu(vu) { return Step::Wait },
+            0x11 | 0x13 if vif1 => {
+                if self.wait_for_vu(vu) || self.wait_for_gif(vu, gif, cmd == 0x13) { return Step::Wait; }
+            }
             0x14 | 0x15 | 0x17 => {
-                if self.wait_for_vu(vu) { return Step::Wait; }
+                if self.wait_for_vu(vu) || (cmd == 0x15 && vif1 && self.wait_for_gif(vu, gif, false)) { return Step::Wait; }
                 self.start_program(vu, if cmd == 0x17 { None } else { Some(imm) });
             }
             0x20 => {
@@ -264,9 +287,10 @@ impl Vif {
             0x50 | 0x51 if vif1 => {
                 let qwords = if imm == 0 { 0x10000 } else { imm as usize };
                 if !self.have(qwords * 4) { return Step::Wait; }
+                if !gif.free_for(2) { self.waiting_for_gif = true; return Step::Wait; }
                 let d = self.take(qwords * 4);
                 for q in d.chunks(4) {
-                    gif.write_qword(q.iter().enumerate().fold(0u128, |a, (i, &w)| a | (w as u128) << (32 * i)));
+                    gif.write_from(2, q.iter().enumerate().fold(0u128, |a, (i, &w)| a | (w as u128) << (32 * i)));
                 }
                 self.direct_qwords += qwords as u64;
                 return Step::Done;
