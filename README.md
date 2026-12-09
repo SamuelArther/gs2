@@ -213,7 +213,8 @@ The CPU tests hand-assemble a few instructions each and check the answers:
   the input buffer that isn't playing and waiting for a half to play out; the WAV header.
 - Memory cards: the card's commands (specs, terminator, setting the page, reading, writing,
   erasing a block), the error-correcting code (known answers and every single-bit error giving
-  its own address), a formatted card's superblock, FAT and root directory, a save written to
+  its own address), formatting byte for byte the way the BIOS does (checked against a card
+  OSDSYS's browser formatted), a formatted card's superblock, FAT and root directory, a save written to
   the card's file and still there when it's loaded again, the SIO2 sending 0x81 commands to
   the card beside the controller.
 - GS: where each format puts a pixel (checked against the manual's own conversion tables for
@@ -239,6 +240,9 @@ Four more tests boot the real BIOS: the EE's start-up, the IOP's start-up and th
 (checking the SBUS registers and the IOP's own text), OSDSYS loading its files through the IOP,
 and OSDSYS's boot animation running on VU0, VU1, VIF1, the GIF and the GS for a billion
 instructions (checking the words "Sony Computer Entertainment" are on the screen).
+`tests/autotests.rs` runs unknownbrackets' ps2autotests (test programs with the output a real PS2
+gives) when `GS2_AUTOTESTS` points at them: the IOP ones (CPU and kernel) all pass; the EE ones
+don't all yet.
 `tests/sound.rs` boots it twice at once with `--wav`, checks both runs made exactly the same
 sound, silent until the boot animation and then the boot sound; it also fast-boots GTA III (if
 it's there) and checks its intro movie's sound comes out through core 0's AutoDMA input.
