@@ -139,6 +139,12 @@ just as the menu would after its animation. From there it's all the game and the
    at about 450 million: a green grid, "RAM OK / ROM OK", then the Rockstar Games logo.
    (The game waits for each VBLANK by reading INTC_STAT in a loop with interrupts on, which
    only works because a real EE takes an interrupt a few cycles late.)
+5. When the first movie ends (about 4.45 billion instructions), the game asks the sound
+   driver (SDRDRV, over SIF RPC) to change streams and yields until the answer comes back.
+   The answer arrives while the EE has interrupts off; the EE takes the waiting DMA interrupt
+   the moment they come back on, restarts its SIF channel and carries on. "Rockstar Games
+   Presents" follows (about 5 billion), then the Grand Theft Auto III logo movie (about 8
+   billion), with the pad polled about once a frame.
 
 Without fast boot, OSDSYS reads the drive's clock every second but never asks what disc is in
 (not looked into yet).
