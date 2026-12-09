@@ -407,8 +407,15 @@ impl Bus {
                         self.iop_io.sio2.fifo_in.extend(w.to_le_bytes());
                     }
                     self.iop_io.dma_done(11);
+                    // the transfer may have been waiting for these bytes
+                    self.iop_io.sio2.try_transfer();
+                    if std::mem::take(&mut self.iop_io.sio2.finished) {
+                        self.iop_io.raise(crate::iop::io::IRQ_SIO2);
+                        self.iop_io.sio2_out_ready = true;
+                    }
                 }
-                12 => {}
+                // SIO2out: an answer may already be waiting
+                12 => if !self.iop_io.sio2.fifo_out.is_empty() { self.sio2_out_dma(); },
                 // SPU2 core 0 / core 1: CHCR bit 0 = from RAM to the SPU2
                 4 | 7 => {
                     let core = if ch == 4 { 0 } else { 1 };

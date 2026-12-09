@@ -31,6 +31,16 @@ pub struct Ps2 {
     pub fast_boot: bool,
     /// what fast boot did (or why it couldn't)
     pub boot_note: Option<String>,
+    /// buttons to hold on the controller in port 1, and when
+    pub presses: Vec<Press>,
+}
+
+/// Holding buttons down (see `pad.rs` for the bits) from EE cycle `at` for `len` cycles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Press {
+    pub at: u64,
+    pub len: u64,
+    pub buttons: u16,
 }
 
 /// How things ended after `run`.
@@ -44,7 +54,7 @@ pub enum Outcome {
 
 impl Ps2 {
     pub fn new(bios: Vec<u8>) -> Ps2 {
-        Ps2 { ee: Ee::new(), iop: Iop::new(), bus: Bus::new(bios), cycles: 0, trace: false, trace_iop: false, fast_boot: false, boot_note: None }
+        Ps2 { ee: Ee::new(), iop: Iop::new(), bus: Bus::new(bios), cycles: 0, trace: false, trace_iop: false, fast_boot: false, boot_note: None, presses: vec![] }
     }
 
     /// Put a disc image in the drive.
@@ -110,8 +120,17 @@ impl Ps2 {
         }
         self.bus.io.tick(1);
         self.cycles += 1;
+        if !self.presses.is_empty() && self.cycles.is_multiple_of(1024) { self.hold_buttons(); }
         if self.cycles.is_multiple_of(EE_PER_IOP) { self.step_iop()?; }
         Ok(())
+    }
+
+    /// Set the controller's buttons from `presses` (and forget the ones that are over).
+    fn hold_buttons(&mut self) {
+        let now = self.cycles;
+        self.presses.retain(|p| p.at + p.len > now);
+        let held = self.presses.iter().filter(|p| p.at <= now).fold(0, |b, p| b | p.buttons);
+        if let Some(pad) = self.bus.iop_io.sio2.pads[0].as_mut() { pad.buttons = held; }
     }
 
     fn step_iop(&mut self) -> Result<(), Stop> {

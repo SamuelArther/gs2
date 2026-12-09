@@ -4,13 +4,17 @@ use gs2::io::reg_name;
 use gs2::ps2::{Outcome, Ps2};
 use std::collections::BTreeSet;
 
-const USAGE: &str = "usage: gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--screenshot FILE.png] [--steps N] [--trace] [--trace-iop]
+const USAGE: &str = "usage: gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--screenshot FILE.png] [--press BUTTONS@WHEN]... [--steps N] [--trace] [--trace-iop]
 
   --bios FILE   the PS2 BIOS to run (default: the 4 MB file in ~/.gs2/bios/)
   --disc ISO    put this disc image in the drive
   --fast-boot   start the disc's program straight away (skip the BIOS menu)
   --screenshot FILE.png
                 save what's on the TV at the end
+  --press BUTTONS@WHEN
+                hold buttons on the controller for a tenth of a second, WHEN
+                instructions in (like start@1500M or cross+up@2.5G); names: start select
+                cross circle square triangle up down left right l1 l2 l3 r1 r2 r3
   --steps N     how many instructions to run (default 50,000,000)
   --trace       print every EE instruction as it runs (use a small --steps!)
   --trace-iop   print every IOP instruction as it runs";
@@ -20,6 +24,7 @@ fn main() {
     let mut disc = None;
     let mut fast_boot = false;
     let mut screenshot: Option<String> = None;
+    let mut presses = vec![];
     let mut steps: u64 = 50_000_000;
     let mut trace = false;
     let mut trace_iop = false;
@@ -30,6 +35,7 @@ fn main() {
             "--disc" => disc = args.next(),
             "--fast-boot" => fast_boot = true,
             "--screenshot" => screenshot = args.next(),
+            "--press" => presses.push(press(&args.next().unwrap_or_default())),
             "--steps" => {
                 let n = args.next().unwrap_or_default().replace(['_', ','], "");
                 steps = n.parse().unwrap_or_else(|_| fail("--steps needs a number"));
@@ -52,6 +58,7 @@ fn main() {
         println!("[gs2] disc: {d}");
     }
     ps2.fast_boot = fast_boot;
+    ps2.presses = presses;
     ps2.trace = trace;
     ps2.trace_iop = trace_iop;
     let started = std::time::Instant::now();
@@ -151,4 +158,20 @@ fn main() {
 fn fail(msg: &str) -> ! {
     eprintln!("[gs2] {msg}");
     std::process::exit(2);
+}
+
+/// A `--press` argument: buttons joined with +, an @, and when (a number, or with M or G).
+fn press(arg: &str) -> gs2::ps2::Press {
+    let bad = || fail(&format!("--press wants BUTTONS@WHEN, like start@1500M, not \"{arg}\""));
+    let (names, when) = arg.split_once('@').unwrap_or_else(bad);
+    let mut buttons = 0;
+    for n in names.split('+') { buttons |= gs2::iop::pad::button(n).unwrap_or_else(bad); }
+    let when = when.replace(['_', ','], "").to_ascii_uppercase();
+    let (num, scale) = match when.strip_suffix('G') {
+        Some(n) => (n.to_string(), 1e9),
+        None => match when.strip_suffix('M') { Some(n) => (n.to_string(), 1e6), None => (when.clone(), 1.0) },
+    };
+    let at = (num.parse::<f64>().unwrap_or_else(|_| bad()) * scale) as u64;
+    // a tenth of a second at the EE's 294.912 MHz
+    gs2::ps2::Press { at, len: 29_491_200, buttons }
 }

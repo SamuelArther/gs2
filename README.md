@@ -13,8 +13,9 @@ Mode7 (SNES), PSXP (PS1) and NUS0 (N64).
 > loads from the disc, it restarts the IOP with the disc's own kernel and modules (all read
 > through the emulated CDVD drive), loads its pad, sound and memory card drivers, starts the
 > sound chip (SPU2), and plays its intro movie (the Rockstar Games logo), decoded by the
-> emulated MPEG decoder (IPU) and drawn by the GS. No sound comes out yet, and there are no
-> controllers, so it can't be played yet.
+> emulated MPEG decoder (IPU) and drawn by the GS. A DualShock 2 is plugged into the first
+> controller port (`--press` holds its buttons at set times; there's no window to play in
+> yet). No sound comes out yet and there are no memory cards.
 
 ## The goal
 
@@ -35,6 +36,9 @@ gs2 --disc GAME.iso         put a disc image in the drive
 gs2 --disc GAME.iso --fast-boot
                             start the disc's program straight away instead of the BIOS menu
 gs2 --screenshot FILE.png   save what's on the TV at the end (a PNG)
+gs2 --press start@2.5G      hold buttons on the controller for a tenth of a second at that
+                            many instructions (start select cross circle square triangle
+                            up down left right l1 l2 l3 r1 r2 r3, joined with +)
 gs2 --steps 100 --trace     print every EE instruction as it runs
 gs2 --trace-iop             print every IOP instruction as it runs (use a small --steps!)
 ```
@@ -162,7 +166,10 @@ The CPU tests hand-assemble a few instructions each and check the answers:
   doesn't branch, divide by zero, exceptions in delay slots, the BIOS exception vector and RFE,
   interrupts through I_STAT/I_MASK/I_CTRL, cache isolation, the IOP's memory map, PRId.
 - IOP hardware: timers (targets, wrapping, one-shot, dividers), the DMA interrupt flags, VBLANK,
-  SIO2 with nothing plugged in, the printf listener.
+  SIO2 with nothing plugged in and with the controller (its answer, a multitap check and an
+  empty memory card slot getting nothing back), the printf listener.
+- The DualShock 2: buttons in digital mode, config mode, switching to analog and to
+  pressure-sensitive buttons.
 - SIF: the flag registers' set/clear rules, a block from EE to IOP and from IOP to EE through
   the real DMA channels (with the quadword padding), and a block bigger than the FIFO.
 - VU (VU0 and VU1): the VU's own float rules (no infinities or denormals, chopping, the adder's
@@ -228,7 +235,7 @@ picture for the movie's green lines).
 | IOP INTC, timers | I_STAT/I_MASK/I_CTRL, 6 timers (3 x 16-bit, 3 x 32-bit) | Done (timer gates not yet) |
 | IOP DMA | 13 channels | Registers and interrupts; SIF0/SIF1/OTC/CDVD/SPU2 really move data, the rest finish at once |
 | SIF | SBUS registers + SIF0/SIF1 DMA between EE and IOP | Done (SIF2 not yet) |
-| SIO2 | Controllers and memory cards | Nothing plugged in |
+| SIO2 | Controllers and memory cards | Transfers run each SEND3 command against its port's device once SIO2in DMA has brought its bytes; RECV1 says whether it answered. A DualShock 2 in port 0 (digital, analog and pressure modes, config commands 0x40-0x4F); no memory cards or multitap yet |
 | CDVD | The disc drive and its "mechacon" | N commands with timing (spin-up, seeks, a sector at a time at 4x DVD / 24x CD speed), IRQ 2, IOP DMA channel 3; S commands (clock, settings EEPROM, model, boot certify); ISO disc images. No tray, no audio CDs, no MagicGate |
 | SPU2 | Sound: two cores of 24 voices, 2 MB of sound memory | Registers, sound memory, the data port, DMA (channels 4 and 7) with timing, AutoDMA, interrupts by address (IRQ 9), STATX, voices (key on/off, ADPCM blocks at their pitch, loop flags, ENDX, ADSR, NAX). Not yet: volume slides, mixing, echo, sound out |
 | USB, DEV9 | ... | Stubs that look idle |
@@ -258,7 +265,7 @@ is in the order those three need things:
 | ~~6c~~ | ~~IPU~~ | Done: GTA III's intro movie plays |
 | 7 | SIF RPC under load + CDVD streaming | The GTAs stream the city, cars and radio from the disc all the time |
 | 8 | SPU2 + ADPCM streaming | Radio stations, voices and sound effects |
-| 10 | Pads, then memory cards (SIO2 with devices) | Playing, then saving |
+| 10 | ~~Pads~~, then memory cards | Pads done (a DualShock 2); memory cards for saving |
 | 11 | Cycle timing on both CPUs | The GTAs are sensitive to EE/IOP/VU timing |
 
 ## License
