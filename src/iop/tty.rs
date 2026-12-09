@@ -19,6 +19,14 @@
 //!   modules print with STDIO's printf/puts/putchar ends up here, and some modules write their
 //!   text here directly. It's exactly what a real PS2 sends to its TTY.
 //! - SYSMEM #14 `Kprintf(format, ...)`: the kernel's own printf, which has its own path.
+//!
+//! Where that text goes on a retail PS2: nowhere. The BIOS's own TTY device takes the bytes and
+//! says it wrote none, and the IOP's file service (FILEIO), printing for an EE program, gives
+//! up on a write that comes back short: of a `printf` from the EE whose text doesn't start on
+//! a 16-byte boundary, only the first few bytes (the ones that came in the request itself) get
+//! written, and the rest is never fetched from the EE. Tools like ps2link put their own TTY in
+//! its place, which sends the text to a PC and says it wrote it all. `Iop::host_tty` does the
+//! same: every `write` to stdout or stderr says all its bytes were written.
 
 use super::Iop;
 use crate::bus::{Bus, IOP_RAM_SIZE};
@@ -31,23 +39,31 @@ fn word(ram: &[u8], at: usize) -> u32 {
 }
 
 /// Called before each IOP instruction runs: is it a linked import stub for a printing function?
-pub(super) fn listen(iop: &Iop, ins: u32, bus: &mut Bus) {
+/// For a `write` to stdout or stderr, says how many bytes it was asked to write.
+pub(super) fn listen(iop: &Iop, ins: u32, bus: &mut Bus) -> Option<u32> {
     // a stub starts with J (primary opcode 2)...
-    if ins >> 26 != 2 { return; }
+    if ins >> 26 != 2 { return None; }
     let phys = iop.cur_pc & 0x1FFF_FFFF;
-    if phys as usize >= 4 * IOP_RAM_SIZE { return; }
+    if phys as usize >= 4 * IOP_RAM_SIZE { return None; }
     let at = phys as usize & (IOP_RAM_SIZE - 1);
     // ...followed by "addiu $zero, $zero, N"
     let tag = word(&bus.iop_ram, at + 4);
-    if tag >> 16 != 0x2400 { return; }
+    if tag >> 16 != 0x2400 { return None; }
     let n = tag & 0xFFFF;
-    let Some(lib) = library_name(&bus.iop_ram, at) else { return };
-    let text = match (lib.as_str(), n) {
-        ("sysmem", 14) => format(bus, iop, 0),
-        ("ioman", 7) if iop.regs[4] == 1 || iop.regs[4] == 2 => bytes(bus, iop.regs[5], iop.regs[6].min(4096)),
-        _ => return,
-    };
-    bus.iop_io.print(&text);
+    let lib = library_name(&bus.iop_ram, at)?;
+    match (lib.as_str(), n) {
+        ("sysmem", 14) => {
+            let text = format(bus, iop, 0);
+            bus.iop_io.print(&text);
+            None
+        }
+        ("ioman", 7) if iop.regs[4] == 1 || iop.regs[4] == 2 => {
+            let text = bytes(bus, iop.regs[5], iop.regs[6].min(4096));
+            bus.iop_io.print(&text);
+            Some(iop.regs[6])
+        }
+        _ => None,
+    }
 }
 
 /// Walk back from a stub, over the stubs before it, to the import table's header, and read the
@@ -227,11 +243,11 @@ mod tests {
         iop.regs[4] = 1; // stdout
         iop.regs[5] = 0x800;
         iop.regs[6] = 6;
-        listen(&iop, 0x0800_4100, &mut bus);
+        assert_eq!(listen(&iop, 0x0800_4100, &mut bus), Some(6));
         assert_eq!(bus.iop_io.console, "hello\n");
         // writing to a file (fd 3) isn't printing
         iop.regs[4] = 3;
-        listen(&iop, 0x0800_4100, &mut bus);
+        assert_eq!(listen(&iop, 0x0800_4100, &mut bus), None);
         assert_eq!(bus.iop_io.console, "hello\n");
         // and #4 isn't a function GS2 listens to
         iop.cur_pc = 0x8000_0514;

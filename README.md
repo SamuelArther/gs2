@@ -241,8 +241,10 @@ Four more tests boot the real BIOS: the EE's start-up, the IOP's start-up and th
 and OSDSYS's boot animation running on VU0, VU1, VIF1, the GIF and the GS for a billion
 instructions (checking the words "Sony Computer Entertainment" are on the screen).
 `tests/autotests.rs` runs unknownbrackets' ps2autotests (test programs with the output a real PS2
-gives) when `GS2_AUTOTESTS` points at them: the IOP ones (CPU and kernel) all pass; the EE ones
-don't all yet.
+gives) when `GS2_AUTOTESTS` points at them, with a TTY like ps2link's attached (`Iop::host_tty`:
+the BIOS's own TTY says it wrote nothing, and the IOP's file service then drops most of an EE
+program's `printf`): 55 of the 78 pass, among them all the IOP ones (CPU and kernel), the EE
+kernel's and the GS's; the rest are EE CPU, FPU, VIF and VU details still to fix.
 `tests/sound.rs` boots it twice at once with `--wav`, checks both runs made exactly the same
 sound, silent until the boot animation and then the boot sound; it also fast-boots GTA III (if
 it's there) and checks its intro movie's sound comes out through core 0's AutoDMA input.

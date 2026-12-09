@@ -307,3 +307,34 @@ fn the_iop_starts_at_the_reset_vector_and_reads_prid() {
     assert_eq!(iop.regs[9], 0x1F);
     assert_eq!(iop.pc, 0xBFC0_000C);
 }
+
+// ---- a host's TTY ----------------------------------------------------------------------------
+
+/// A program that writes 6 bytes to stdout through a linked IOMAN import stub, whose `write`
+/// (like the BIOS's own TTY's) says it wrote none; the count comes back in s0.
+fn write_to_stdout(host_tty: bool) -> u32 {
+    let mut t = T::new(&[
+        addiu(4, 0, 1),     // fd 1
+        addiu(5, 0, 0x800), // the text
+        jal(0x8000_051C),   // write(1, text, 6)
+        addiu(6, 0, 6),
+        addu(16, 2, 0),     // s0 = what it says it wrote
+    ]);
+    // the import table: "ioman" #4, then #7 (write), already linked to functions at 0x4000/0x4100
+    let table: [u32; 9] = [0x41E0_0000, 0, 0x0101, u32::from_le_bytes(*b"ioma"), u32::from_le_bytes(*b"n\0\0\0"),
+        0x0800_1000, 0x2400_0004, 0x0800_1040, 0x2400_0007];
+    for (i, w) in table.iter().enumerate() { t.bus.iop_write32(0x8000_0500 + 4 * i as u32, *w); }
+    t.bus.iop_write32(0x8000_4100, jr(31));
+    t.bus.iop_write32(0x8000_4104, addiu(2, 0, 0));
+    for (i, c) in b"hello\n".iter().enumerate() { t.bus.iop_ram[0x800 + i] = *c; }
+    t.iop.host_tty = host_tty;
+    t.run(9);
+    assert_eq!(t.bus.iop_io.console, "hello\n");
+    t.r(16)
+}
+
+#[test]
+fn with_a_host_tty_a_write_to_stdout_says_it_wrote_everything() {
+    assert_eq!(write_to_stdout(false), 0, "the BIOS's TTY says it wrote nothing");
+    assert_eq!(write_to_stdout(true), 6, "ps2link's says it wrote it all");
+}

@@ -91,6 +91,11 @@ pub struct Iop {
     pub steps: u64,
     /// Watch the IOP's modules call their printing functions and collect the text (see `tty.rs`).
     pub listen_for_printf: bool,
+    /// A host's TTY is attached, as ps2link's is: a `write` to stdout or stderr says it wrote
+    /// every byte (the BIOS's own TTY says none; see `tty.rs`).
+    pub host_tty: bool,
+    /// such a write in progress: (where it returns to, how many bytes to say it wrote)
+    tty_return: Option<(u32, u32)>,
 }
 
 impl Default for Iop {
@@ -121,6 +126,8 @@ impl Iop {
             cop0_misc: [0; 16],
             steps: 0,
             listen_for_printf: true,
+            host_tty: false,
+            tty_return: None,
         }
     }
 
@@ -168,8 +175,19 @@ impl Iop {
             self.exception(Exception::LoadAddress);
             return Ok(());
         }
+        if let Some((ra, n)) = self.tty_return {
+            if self.cur_pc == ra {
+                self.tty_return = None;
+                self.regs[2] = n;
+                // (and if the return's delay slot is loading v0, that lands as the count too)
+                if self.load.0 == 2 { self.load.1 = n; }
+            }
+        }
         let ins = bus.iop_read32(self.cur_pc);
-        if self.listen_for_printf { tty::listen(self, ins, bus); }
+        if self.listen_for_printf {
+            let wrote = tty::listen(self, ins, bus);
+            if let (Some(n), true) = (wrote, self.host_tty) { self.tty_return = Some((self.regs[31], n)); }
+        }
         let (pc, next, slot, taken) = (self.pc, self.next_pc, self.in_delay, self.taken_slot);
         self.pc = self.next_pc;
         self.next_pc = self.pc.wrapping_add(4);

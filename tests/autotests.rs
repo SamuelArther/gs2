@@ -87,6 +87,9 @@ fn run(rom: &[u8], base: &Path) -> String {
     };
     let mut ps2 = Ps2::new(rom);
     ps2.quiet();
+    // the tests were made with ps2link, whose TTY takes all the text (the BIOS's says it took
+    // none, and then the IOP's file service drops most of an EE program's printf)
+    ps2.iop.host_tty = true;
     let mut elf = elf;
     let mut stop = None;
     for i in 1..=LIMIT {
