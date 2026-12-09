@@ -8,7 +8,11 @@ Mode7 (SNES), PSXP (PS1) and NUS0 (N64).
 > over the SIF, the IOP boots its kernel and modules, and the PS2's menu program (OSDSYS) starts and
 > loads its fonts, sounds, textures and icons through the IOP, then plays its boot animation with
 > both vector units: VU0 for its maths, VU1 microprograms fed by VIF1, and GS packets streaming
-> through the GIF. There's no GS yet, so no picture (and no sound).
+> through the GIF. With a disc image (`--disc`) and `--fast-boot`, GTA III starts: its program
+> loads from the disc, it restarts the IOP with the disc's own kernel and modules (all read
+> through the emulated CDVD drive) and loads its pad, sound and memory card drivers, then waits
+> for the sound chip (SPU2), which isn't there yet. There's no GS yet, so no picture (and no
+> sound).
 
 ## The goal
 
@@ -25,6 +29,9 @@ cargo build --release
 gs2                         boot the BIOS in ~/.gs2/bios/ for 50 million instructions
 gs2 --bios FILE             boot that BIOS instead
 gs2 --steps N               run N instructions
+gs2 --disc GAME.iso         put a disc image in the drive
+gs2 --disc GAME.iso --fast-boot
+                            start the disc's program straight away instead of the BIOS menu
 gs2 --steps 100 --trace     print every EE instruction as it runs
 gs2 --trace-iop             print every IOP instruction as it runs (use a small --steps!)
 ```
@@ -104,6 +111,24 @@ open fd = -6
    It keeps going like that for as long as it's left running (checked to 4 billion
    instructions): the next thing it needs is a GS to draw on.
 
+### How far a game gets (GTA III, fast boot)
+
+Fast boot waits for the kernel to start its first user program (OSDSYS) and starts the disc's
+program instead, the one SYSTEM.CNF's `BOOT2` line names (read with GS2's own ISO 9660 reader),
+just as the menu would after its animation. From there it's all the game and the BIOS:
+
+1. GTA III's program asks the IOP to reboot from the disc's IOP image: the IOP's CDVD driver
+   reads it with N commands (ReadCd), the drive spins up (a third of a second), seeks and hands
+   over sectors at the disc's speed through IOP DMA channel 3, ending each read with IRQ 2.
+   The disc's own IOP kernel (version 2.1) starts.
+2. It loads SIO2MAN, PADMAN, LIBSD, SDRDRV, MCMAN and MCSERV from `cdrom0:\SYSTEM\`.
+3. The sound driver (SDRDRV) starts up the SPU2 and waits for it to say it's ready, which the
+   stub never does, so the game waits for the sound driver forever (about 355 million
+   instructions in). Next: the SPU2.
+
+Without fast boot, OSDSYS reads the drive's clock every second but never asks what disc is in
+(it doesn't get that far without a GS and SPU2 yet).
+
 The IOP's text is collected by watching its modules call IOMAN's `write` to stdout (and the
 kernel's `Kprintf`) through their import tables: that's the same text a PS2 development kit
 shows on its TTY. See `src/iop/tty.rs`.
@@ -139,6 +164,11 @@ The CPU tests hand-assemble a few instructions each and check the answers:
 - VIF and GIF: every VIFcode (UNPACK in every format with masks, modes and the cycle register,
   MPG, MSCAL/MSCNT with VIF1's double buffer, DIRECT), GIFtag parsing in all three formats, the
   GIF's paths taking turns (PATH3 masking, VIF1 waiting for the GIF, XGKICK waiting and wrapping).
+- CDVD: S commands answering a byte at a time (mechacon version, boot certify, the clock in BCD
+  with a new year rolling over, the settings EEPROM's words and config records), reads spinning
+  up then taking a sector's time each (ReadDvd's 2064-byte blocks with their header), the sticky
+  status, and sectors going into IOP RAM by DMA channel 3 with IRQ 2 at the end.
+- ISO 9660 and ELF: finding files in directories, SYSTEM.CNF's BOOT2, an ELF's loadable pieces.
 - EE DMAC: a bus clock per quadword and per tag, every chain tag (CALL/RET nesting, TIE, chains
   started with QWC), slice channels taking turns, a busy VIF filling its FIFO and holding its
   channel, scratchpad transfers (normal, interleaved, destination chain), the MFIFO ring (running
@@ -147,7 +177,9 @@ The CPU tests hand-assemble a few instructions each and check the answers:
 Four more tests boot the real BIOS: the EE's start-up, the IOP's start-up and the handshake
 (checking the SBUS registers and the IOP's own text), OSDSYS loading its files through the IOP,
 and OSDSYS's boot animation running on VU0, VU1, VIF1 and the GIF for a billion instructions.
-They skip themselves if there's no BIOS.
+They skip themselves if there's no BIOS. One more (`tests/disc.rs`) fast-boots GTA III, if
+there's an image of it in `~/Games/PS2` (or one named by `GS2_DISC`), and checks the game
+reboots the IOP from the disc and loads its drivers.
 
 ## What's there so far
 
@@ -164,10 +196,11 @@ They skip themselves if there's no BIOS.
 | IOP core | LSI R3000A (MIPS I, the PS1's CPU), 36.864 MHz: one instruction for every 8 of the EE's | Done: every MIPS I instruction, load delays, COP0, exceptions, interrupts |
 | IOP memory | 2 MB RAM, 1 KB scratchpad, the same BIOS ROM | Done |
 | IOP INTC, timers | I_STAT/I_MASK/I_CTRL, 6 timers (3 x 16-bit, 3 x 32-bit) | Done (timer gates not yet) |
-| IOP DMA | 13 channels | Registers and interrupts; SIF0/SIF1/OTC really move data, the rest finish at once |
+| IOP DMA | 13 channels | Registers and interrupts; SIF0/SIF1/OTC/CDVD really move data, the rest finish at once |
 | SIF | SBUS registers + SIF0/SIF1 DMA between EE and IOP | Done (SIF2 not yet) |
 | SIO2 | Controllers and memory cards | Nothing plugged in |
-| CDVD, SPU2, USB, DEV9 | The disc drive, sound, ... | Stubs that look idle |
+| CDVD | The disc drive and its "mechacon" | N commands with timing (spin-up, seeks, a sector at a time at 4x DVD / 24x CD speed), IRQ 2, IOP DMA channel 3; S commands (clock, settings EEPROM, model, boot certify); ISO disc images. No tray, no audio CDs, no MagicGate |
+| SPU2, USB, DEV9 | Sound, ... | Stubs that look idle |
 | GS, IPU | Drawing, MPEG decoding | Registers remembered, nothing drawn yet |
 
 What's different about the PS2's IOP compared with a PS1 (all in `src/iop/`): PRId says 0x1F;
@@ -186,9 +219,10 @@ is in the order those three need things:
 | ~~1~~ | ~~VU0 macro mode, VU1, VIF, GIF packets~~ | Done: OSDSYS's boot animation runs on them |
 | ~~2~~ | ~~DMAC, properly~~ | Done: every channel, with timing, stalls, MFIFO and the interrupts games wait on |
 | ~~3~~ | ~~EE TLB~~ | Done: the kernel's mappings (and OSDSYS's 0xFFFFxxxx ones) really go through it |
-| 4 | CDVD drive + disc images | Booting a disc: SYSTEM.CNF, the game's ELF, reading sectors (N/S commands, IRQ 2) |
+| ~~4~~ | ~~CDVD drive + disc images~~ | Done: GTA III fast-boots and loads its IOP modules from the disc |
 | 5 | GS | The first pixels: OSDSYS's animation and menu, then RenderWare's VU1 output |
-| 6 | IOP reboot with the game's modules | The GTAs load their own IOP modules (IOPRP image, sound/streaming drivers) from the disc |
+| ~~6~~ | ~~IOP reboot with the game's modules~~ | Done: GTA III's IOPRP image and modules |
+| 6b | SPU2 (registers, memory, DMA, IRQ) | GTA III's sound driver waits on it before the game goes on |
 | 7 | SIF RPC under load + CDVD streaming | The GTAs stream the city, cars and radio from the disc all the time |
 | 8 | SPU2 + ADPCM streaming | Radio stations, voices and sound effects |
 | 9 | IPU | The intro movies (MPEG-2) |

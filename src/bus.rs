@@ -387,6 +387,8 @@ impl Bus {
             if kicked & (1 << ch) == 0 { continue; }
             match ch {
                 9 | 10 => self.sif.reset_iop_channel(ch),
+                // CDVD: collects sectors from the drive's buffer as they're read (`cdvd_dma`)
+                3 => {}
                 11 => {
                     for a in self.iop_dma_block_addresses(11) {
                         let w = u32::from_le_bytes(self.iop_ram[a..a + 4].try_into().unwrap());
@@ -425,6 +427,30 @@ impl Bus {
         let blocks = (d.bcr[ch] >> 16).max(1);
         let start = d.madr[ch];
         (0..size * blocks).map(|i| (start.wrapping_add(4 * i) as usize) & (IOP_RAM_SIZE - 1) & !3).collect()
+    }
+
+    /// IOP DMA channel 3 (CDVD): move whole blocks out of the drive's buffer as they arrive
+    /// (BCR: bits 0-15 = words per block, bits 16-31 = blocks).
+    pub fn cdvd_dma(&mut self) {
+        let d = &self.iop_io.dma;
+        if d.chcr[3] & crate::iop::io::CHCR_START == 0 || !self.iop_io.dma_allowed(3) { return; }
+        let words = (d.bcr[3] & 0xFFFF).max(1) as usize;
+        loop {
+            let blocks = self.iop_io.dma.bcr[3] >> 16;
+            if blocks == 0 {
+                self.iop_io.dma_done(3);
+                return;
+            }
+            if self.iop_io.cdvd.buffer.len() < words * 4 { return; }
+            let mut a = self.iop_io.dma.madr[3];
+            for _ in 0..words * 4 {
+                let b = self.iop_io.cdvd.buffer.pop_front().unwrap();
+                self.iop_ram[a as usize & (IOP_RAM_SIZE - 1)] = b;
+                a = a.wrapping_add(1);
+            }
+            self.iop_io.dma.madr[3] = a & 0x00FF_FFFF;
+            self.iop_io.dma.bcr[3] = (blocks - 1) << 16 | (words as u32);
+        }
     }
 
     /// An SIO2 transfer finished: if SIO2out (DMA channel 12) is waiting, give it the answer.

@@ -7,7 +7,7 @@
 //! | 0x1F80_1100 | Timers 0-2 (16-bit, the PS1's) | Done (gates not yet) |
 //! | 0x1F80_1480 | Timers 3-5 (32-bit, new on the PS2) | Done (gates not yet) |
 //! | 0x1F80_1500 | DMA channels 7-12 + DPCR2/DICR2/DMACEN/DMACINTEN | Registers (SIF0/SIF1: see `sif.rs`) |
-//! | 0x1F40_2000 | CDVD: the disc drive and its "mechacon" | Stub (always idle) |
+//! | 0x1F40_2000 | CDVD: the disc drive and its "mechacon" | Done (see `cdvd.rs`) |
 //! | 0x1F90_0000 | SPU2: sound | Stub (always idle) |
 //! | 0x1F80_8200 | SIO2: controllers and memory cards | Nothing plugged in (see `sio2.rs`) |
 //! | 0x1F80_1600 | USB | Stub |
@@ -19,6 +19,7 @@
 //! The numbers come from public documentation: psx-spx for the parts the PS2's IOP shares with
 //! the PS1, and ps2tek for the PS2's additions.
 
+use super::cdvd::Cdvd;
 use super::sio2::Sio2;
 use std::collections::HashMap;
 
@@ -86,6 +87,8 @@ pub struct IopIo {
     /// channels that were just started and haven't been looked at yet (bit n = channel n)
     pub dma_kicked: u32,
     pub sio2: Sio2,
+    /// the disc drive
+    pub cdvd: Cdvd,
     /// an SIO2 transfer just finished: the SIO2out DMA channel can collect the answer
     pub sio2_out_ready: bool,
 
@@ -192,6 +195,7 @@ impl IopIo {
             },
             dma_kicked: 0,
             sio2: Sio2::default(),
+            cdvd: Cdvd::new(),
             sio2_out_ready: false,
             line_clock: 0,
             line: 0,
@@ -249,6 +253,12 @@ impl IopIo {
 
     /// Read `size` bytes (1, 2 or 4) from a register.
     pub fn read(&mut self, addr: u32, size: u32) -> u32 {
+        // the CDVD's registers are bytes
+        if (0x1F40_2000..=0x1F40_20FF).contains(&addr) {
+            let v = (0..size).fold(0, |v, i| v | (self.cdvd.read8(addr + i) as u32) << (8 * i));
+            self.last = Some(Access { write: false, addr, value: v });
+            return v;
+        }
         let word = addr & !3;
         let v = self.read32(word) >> (8 * (addr & 3));
         match size { 1 => v & 0xFF, 2 => v & 0xFFFF, _ => v }
@@ -257,6 +267,11 @@ impl IopIo {
     /// Write `size` bytes (1, 2 or 4) to a register. Narrow writes are merged into the 32-bit
     /// register they belong to.
     pub fn write(&mut self, addr: u32, value: u32, size: u32) {
+        if (0x1F40_2000..=0x1F40_20FF).contains(&addr) {
+            self.last = Some(Access { write: true, addr, value });
+            for i in 0..size { self.cdvd.write8(addr + i, (value >> (8 * i)) as u8); }
+            return;
+        }
         if size == 4 { return self.write32(addr, value); }
         let word = addr & !3;
         let shift = 8 * (addr & 3);
@@ -294,7 +309,6 @@ impl IopIo {
             0x1F80_1578 => self.dma.dmacen,
             0x1F80_157C => self.dma.dmacinten,
             0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF => self.timer_read(addr),
-            // CDVD: N-command and S-command status say "ready, nothing waiting" (bit 6)
             a if Sio2::owns(a) => self.sio2.read(a),
             // SPU2 STATX for core 0 and core 1: bit 7 set = "ready, no DMA going on". There's no
             // SPU2 yet, so it's always idle (the BIOS's sound driver waits for this bit).
@@ -303,8 +317,6 @@ impl IopIo {
                 self.log("read  SPU2 STATX", addr, Some(v));
                 v
             }
-            0x1F40_2004 => self.cdvd_read(addr),
-            0x1F40_2014 => self.cdvd_read(addr),
             _ => {
                 let v = self.stub.get(&addr).copied().unwrap_or(0);
                 self.log("read  stub", addr, Some(v));
@@ -417,21 +429,6 @@ impl IopIo {
         if master && !was && irqs_allowed { self.raise(IRQ_DMA); }
     }
 
-    // ---- CDVD ------------------------------------------------------------------------------
-    //
-    // Just enough for the drive to look idle: the N-command status (0x1F402005) and S-command
-    // status (0x1F402017) registers have bit 6 set, meaning "ready / no answer waiting".
-
-    fn cdvd_read(&mut self, addr: u32) -> u32 {
-        let stored = self.stub.get(&addr).copied().unwrap_or(0);
-        self.log("read  CDVD", addr, Some(stored));
-        // byte 1 of the word (0x1F402005 / 0x1F402015) and byte 3 (0x1F402017)
-        match addr {
-            0x1F40_2004 => (stored & !0xFF00) | 0x4000,
-            _ => (stored & !0xFF00_0000) | 0x4000_0000,
-        }
-    }
-
     // ---- timers ----------------------------------------------------------------------------
     //
     // Mode register bits (ps2tek, psx-spx):
@@ -503,6 +500,9 @@ impl IopIo {
             t.partial %= den;
             for _ in 0..ticks { self.timer_count(n); }
         }
+
+        self.cdvd.tick(clocks as u64);
+        if std::mem::take(&mut self.cdvd.irq) { self.raise(IRQ_CDVD); }
 
         let mut ev = VideoEvents::default();
         self.line_clock += clocks;

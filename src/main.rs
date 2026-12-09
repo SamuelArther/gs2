@@ -4,15 +4,19 @@ use gs2::io::reg_name;
 use gs2::ps2::{Outcome, Ps2};
 use std::collections::BTreeSet;
 
-const USAGE: &str = "usage: gs2 [--bios FILE] [--steps N] [--trace] [--trace-iop]
+const USAGE: &str = "usage: gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--steps N] [--trace] [--trace-iop]
 
   --bios FILE   the PS2 BIOS to run (default: the 4 MB file in ~/.gs2/bios/)
+  --disc ISO    put this disc image in the drive
+  --fast-boot   start the disc's program straight away (skip the BIOS menu)
   --steps N     how many instructions to run (default 50,000,000)
   --trace       print every EE instruction as it runs (use a small --steps!)
   --trace-iop   print every IOP instruction as it runs";
 
 fn main() {
     let mut bios_choice = None;
+    let mut disc = None;
+    let mut fast_boot = false;
     let mut steps: u64 = 50_000_000;
     let mut trace = false;
     let mut trace_iop = false;
@@ -20,6 +24,8 @@ fn main() {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--bios" => bios_choice = args.next(),
+            "--disc" => disc = args.next(),
+            "--fast-boot" => fast_boot = true,
             "--steps" => {
                 let n = args.next().unwrap_or_default().replace(['_', ','], "");
                 steps = n.parse().unwrap_or_else(|_| fail("--steps needs a number"));
@@ -37,6 +43,11 @@ fn main() {
     println!("[gs2] md5 {}, version {}", bios.md5, bios.version.as_deref().unwrap_or("?"));
 
     let mut ps2 = Ps2::new(bios.rom);
+    if let Some(d) = &disc {
+        ps2.insert_disc(std::path::Path::new(d)).unwrap_or_else(|e| fail(&format!("can't open the disc image {d}: {e}")));
+        println!("[gs2] disc: {d}");
+    }
+    ps2.fast_boot = fast_boot;
     ps2.trace = trace;
     ps2.trace_iop = trace_iop;
     let started = std::time::Instant::now();
@@ -54,6 +65,7 @@ fn main() {
         }
     }
     let secs = started.elapsed().as_secs_f64();
+    if let Some(n) = &ps2.boot_note { println!("[gs2] {n}"); }
 
     println!();
     match &outcome {
