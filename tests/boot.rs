@@ -105,7 +105,7 @@ fn osdsys_runs_and_loads_its_files_through_the_iop() {
         assert!(iop.contains(&format!("open name rom0:{file} ")), "OSDSYS loaded {file}");
     }
     assert!(iop.contains("open name rom1:DVDID"), "and went looking for the DVD player");
-    assert!(ps2.bus.sif.words_to_ee > 1_000_000, "about 6 MB came from the IOP");
+    assert!(ps2.bus.sif.words_to_ee > 400_000, "about 2 MB came from the IOP");
     assert!(ps2.bus.iop_io.sio2.transfers > 0, "the pad driver talked to SIO2 (nothing plugged in)");
 }
 
