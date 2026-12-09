@@ -21,7 +21,7 @@ const USAGE: &str = "usage: gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--scre
                 save what came out of the sound chip (48 kHz stereo)
   --memcard FILE
                 the memory card in slot 1 (a raw 8 MB image; default
-                ~/.gs2/memcards/slot1.ps2): made and formatted if it isn't there,
+                ~/.gs2/memcards/slot1.ps2): made (blank) if it isn't there,
                 saved back at the end if anything was written to it
   --no-memcard  leave the memory card slots empty
   --press BUTTONS@WHEN
