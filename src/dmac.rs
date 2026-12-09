@@ -289,7 +289,9 @@ impl Dmac {
                             _ => {}
                         }
                     }
-                    0x10 => ch.madr = address,
+                    // (the scratchpad channels' MADR is always main memory: bit 31 doesn't
+                    // stick, ps2autotests dma/spr/normal)
+                    0x10 => ch.madr = if c >= 8 { address & 0x7FFF_FFF0 } else { address },
                     0x20 => ch.qwc = v & 0xFFFF,
                     0x30 => ch.tadr = address,
                     0x40 => ch.asr[0] = address,
