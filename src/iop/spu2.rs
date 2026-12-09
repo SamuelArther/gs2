@@ -38,7 +38,9 @@ fn transfer_clocks(n: usize) -> u64 {
     (n as u64 * 0x420 / 0x200).max(1)
 }
 
-/// ATTR bits (ps2sdk libsd-common.h, psx-spx).
+/// ATTR bits (ps2sdk libsd-common.h, psx-spx). Bit 15 is psx-spx's "SPU Soft Reset (0=Reset/
+/// KeyOff, 1=Normal)".
+const ATTR_ON: u16 = 1 << 15;
 const ATTR_EFFECTS: u16 = 1 << 7;
 const ATTR_IRQ: u16 = 1 << 6;
 /// ATTR bits 4-5: the transfer mode (1 = data port writes, 2 = DMA write, 3 = DMA read).
@@ -551,6 +553,8 @@ impl Spu2 {
             0x19A => self.write_attr(c, v),
             0x19C => core.irqa = Spu2::pair(v, Spu2::lo(core.irqa)),
             0x19E => core.irqa = Spu2::pair(Spu2::hi(core.irqa), v),
+            // psx-spx: while ATTR bit 15 (soft reset) is 0, key on writes are ignored
+            0x1A0 | 0x1A2 if core.attr & ATTR_ON == 0 => core.kon[((r - 0x1A0) / 2) as usize] = v,
             0x1A0 | 0x1A2 => {
                 let half = ((r - 0x1A0) / 2) as usize;
                 core.kon[half] = v;
@@ -571,8 +575,13 @@ impl Spu2 {
             0x1B0 => {
                 core.admas = v;
                 if v & (1 << c) == 0 {
+                    // AutoDMA off: what was waiting for the input area is dropped, and the
+                    // core isn't busy with that transfer any more (STATX bit 10). (Seen on GTA
+                    // III's sound driver: it turns AutoDMA off, resets the core and waits for
+                    // STATX to say it isn't busy.)
                     core.adma.clear();
                     core.adma_free = [true; 2];
+                    if matches!(core.transfer, Some(Transfer { at: None, .. })) { core.transfer = None; }
                 }
             }
             0x1C0..=0x2DF => {
@@ -852,6 +861,15 @@ impl Spu2 {
     /// `sin` is core 0's output (core 1's external input).
     fn core_sample(&mut self, c: usize, sin: [i32; 2]) -> [i32; 2] {
         let pos = self.pos;
+        // psx-spx: while ATTR bit 15 is 0, all voices are keyed off with their envelopes at 0
+        if self.cores[c].attr & ATTR_ON == 0 {
+            let core = &mut self.cores[c];
+            core.kon_pending = 0;
+            for vo in core.voices.iter_mut() {
+                vo.phase = Phase::Off;
+                vo.env = 0;
+            }
+        }
         // key on / key off written since the last sample
         let (kon, kof) = (std::mem::take(&mut self.cores[c].kon_pending), std::mem::take(&mut self.cores[c].kof_pending));
         for v in 0..24 {

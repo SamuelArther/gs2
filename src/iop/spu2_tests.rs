@@ -4,7 +4,13 @@ use super::*;
 
 const C0: u32 = 0x1F90_0000;
 
-fn spu() -> Spu2 { Spu2::new() }
+/// An SPU2 with both cores out of soft reset (ATTR bit 15).
+fn spu() -> Spu2 {
+    let mut s = Spu2::new();
+    s.write16(C0 + 0x19A, ATTR_ON);
+    s.write16(C0 + 0x400 + 0x19A, ATTR_ON);
+    s
+}
 
 /// Voice `v`'s register `r` (0 VOLL ... 7 VOLXR) on core `c`.
 fn vreg(c: u32, v: u32, r: u32) -> u32 { C0 + 0x400 * c + 16 * v + 2 * r }
@@ -312,4 +318,46 @@ fn a_wav_file_header() {
     assert_eq!(u32::from_le_bytes(w[4..8].try_into().unwrap()), 36 + 4);
     assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), 48_000);
     assert_eq!(&w[44..48], &[1, 0, 0xFF, 0xFF]);
+}
+
+#[test]
+fn in_soft_reset_voices_are_off_and_key_on_is_ignored() {
+    let mut s = spu();
+    tone(&mut s, 0x3000, 3 | 4);
+    s.write16(areg(0, 0, 1), 0x3000);
+    s.write16(vreg(0, 0, 2), 0x1000);
+    s.write16(vreg(0, 0, 3), 0x000F);
+    s.write16(vreg(0, 0, 4), 0x1FC0);
+    key_on(&mut s, 0, 0);
+    samples(&mut s, 50);
+    assert!(s.read16(vreg(0, 0, 5)) > 0, "playing");
+    // ATTR bit 15 to 0: every voice keyed off, its envelope at 0 (psx-spx)
+    s.write16(C0 + 0x19A, 0);
+    samples(&mut s, 1);
+    assert_eq!(s.read16(vreg(0, 0, 5)), 0);
+    key_on(&mut s, 0, 0);
+    samples(&mut s, 50);
+    assert_eq!(s.read16(vreg(0, 0, 5)), 0, "key on ignored in reset");
+    assert_eq!(s.key_ons, [1, 0]);
+    s.write16(C0 + 0x19A, ATTR_ON);
+    key_on(&mut s, 0, 0);
+    samples(&mut s, 50);
+    assert!(s.read16(vreg(0, 0, 5)) > 0, "and back again");
+}
+
+/// What GTA III's sound driver does after its intro movie: AutoDMA off, the core reset (ATTR
+/// 0, then bit 15), then it waits for STATX to show nothing busy.
+#[test]
+fn a_reset_after_autodma_finishes_with_statx_not_busy() {
+    let mut s = spu();
+    s.write16(C0 + 0x1B0, 1);
+    s.dma_write(0, vec![0; 4096], 0x100);
+    assert_ne!(s.read16(C0 + 0x344) & STATX_BUSY, 0, "busy feeding the input area");
+    s.write16(C0 + 0x1B0, 0);
+    s.write16(C0 + 0x19A, 0);
+    s.write16(C0 + 0x19A, ATTR_ON);
+    assert_eq!(s.read16(C0 + 0x344), 0, "the reset is done: nothing busy, mode 0");
+    samples(&mut s, 1000);
+    assert_eq!(s.read16(C0 + 0x344), 0);
+    assert!(s.dma_done.is_empty(), "the dropped AutoDMA transfer doesn't finish");
 }
