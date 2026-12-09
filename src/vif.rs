@@ -36,7 +36,9 @@
 //!
 //! GS2's VIFs only work on a command once all of its data has arrived, and do it all at once.
 //! They wait (keeping the rest of the stream) when a command needs the VU to be idle.
-//! Not done yet: the interrupt bit's stall, reading VU memory back out through VIF1.
+//! A command with the interrupt bit stops the VIF after it (STAT.VIS) until FBRST.STC, except
+//! MARK, which only interrupts (ps2autotests dma/vif/intstall).
+//! Not done yet: reading VU memory back out through VIF1.
 
 use crate::gif::Gif;
 use crate::vu::Vu;
@@ -71,6 +73,12 @@ pub struct Vif {
     mrk: bool,
     /// an interrupt bit came through: the EE's INTC hears about it (VIF0 = 4, VIF1 = 5)
     pub interrupt: bool,
+    /// STAT.INT: an interrupt bit came through (until FBRST.STC)
+    int_seen: bool,
+    /// STAT.VIS: stopped after a command with the interrupt bit (until FBRST.STC)
+    int_stall: bool,
+    /// NUM: vectors (or instruction pairs) still to come for the command waiting for its data
+    num: u32,
     /// the VIF is waiting for its VU to finish
     waiting_for_vu: bool,
     /// VIF1 is waiting for the GIF (DIRECT, FLUSH, FLUSHA, MSCALF)
@@ -117,6 +125,9 @@ impl Vif {
             col: [0; 4],
             mrk: false,
             interrupt: false,
+            int_seen: false,
+            int_stall: false,
+            num: 0,
             waiting_for_vu: false,
             waiting_for_gif: false,
             commands: 0,
@@ -130,7 +141,7 @@ impl Vif {
     }
 
     /// Is the VIF stuck waiting (for its VU), so that the FIFO only fills up?
-    pub fn blocked(&self) -> bool { self.waiting_for_vu || self.waiting_for_gif }
+    pub fn blocked(&self) -> bool { self.waiting_for_vu || self.waiting_for_gif || self.int_stall }
 
     /// Add a whole quadword to the FIFO (from DMA, or a 128-bit write).
     pub fn push_qword(&mut self, words: [u32; 4]) { self.fifo.extend(words); }
@@ -151,7 +162,8 @@ impl Vif {
             0x30 => self.mark,
             0x40 => self.cycle,
             0x50 => self.mode,
-            0x60 => 0, // NUM: always finished
+            // NUM (VIF0's is 8 bits, so 256 reads as 0)
+            0x60 => if self.id == 0 { self.num & 0xFF } else { self.num },
             0x70 => self.mask,
             0x80 => self.code,
             0x90 => self.itops,
@@ -176,7 +188,7 @@ impl Vif {
                         (self.commands, self.unpacked, self.mpg_pairs, self.direct_qwords, self.programs_started);
                     *self = Vif { commands, unpacked, mpg_pairs, direct_qwords, programs_started, unknown: std::mem::take(&mut self.unknown), ..Vif::new(self.id) };
                 }
-                if v & 8 != 0 { self.interrupt = false; }
+                if v & 8 != 0 { self.interrupt = false; self.int_seen = false; self.int_stall = false; }
             }
             0x20 => self.err = v & 7,
             0x30 => { self.mark = v & 0xFFFF; self.mrk = false; }
@@ -191,10 +203,11 @@ impl Vif {
     /// (waiting for the VU), bit 3 = VGW (waiting for the GIF), bit 6 = MRK, bit 7 = DBF,
     /// bits 24-28 = quadwords in the FIFO.
     fn stat(&self, vu: &Vu) -> u32 {
-        let vps = if self.fifo.is_empty() { 0 } else if self.waiting_for_vu { 2 } else { 1 };
-        let fqc = (self.fifo.len() as u32 / 4).min(if self.id == 0 { 8 } else { 16 });
+        let vps = if self.int_stall { 2 } else if self.fifo.is_empty() { 0 } else if self.waiting_for_vu { 2 } else { 1 };
+        // (stopped by an interrupt bit, a real VIF shows an empty FIFO: dma/vif/intstall)
+        let fqc = if self.int_stall { 0 } else { (self.fifo.len() as u32 / 4).min(if self.id == 0 { 8 } else { 16 }) };
         vps | (((self.waiting_for_vu && vu.running) as u32) << 2) | ((self.waiting_for_gif as u32) << 3) | ((self.mrk as u32) << 6)
-            | ((self.dbf as u32) << 7) | ((self.interrupt as u32) << 11) | (fqc << 24)
+            | ((self.dbf as u32) << 7) | ((self.int_stall as u32) << 10) | ((self.int_seen as u32) << 11) | (fqc << 24)
     }
 
     // ---- running the stream -----------------------------------------------------------------
@@ -202,15 +215,23 @@ impl Vif {
     /// Work through as much of the FIFO as possible.
     pub fn run(&mut self, vu: &mut Vu, gif: &mut Gif) {
         while let Some(&code) = self.fifo.front() {
+            if self.int_stall { return; }
+            self.code = code;
             match self.command(code, vu, gif) {
                 Step::Done => {
-                    self.code = code;
+                    self.num = 0;
                     self.commands += 1;
                     if self.recent.len() == 64 { self.recent.pop_front(); }
                     self.recent.push_back(code);
                     self.waiting_for_vu = false;
                     self.waiting_for_gif = false;
-                    if code & 0x8000_0000 != 0 { self.interrupt = true; }
+                    // the interrupt bit (unless ERR.MII masks it): MARK just interrupts, the
+                    // rest also stop the VIF until FBRST.STC
+                    if code & 0x8000_0000 != 0 && self.err & 1 == 0 {
+                        self.interrupt = true;
+                        self.int_seen = true;
+                        self.int_stall = (code >> 24) & 0x7F != 0x07;
+                    }
                 }
                 Step::Wait => return,
             }
@@ -338,15 +359,17 @@ impl Vif {
         let unsigned = imm & 0x4000 != 0;
         let mut addr = imm & 0x3FF;
         if imm & 0x8000 != 0 && self.id == 1 { addr += self.tops; }
-        let (cl, wl) = match (self.cycle & 0xFF, (self.cycle >> 8) & 0xFF) {
-            (_, 0) | (0, _) => (1, 1),
-            (c, w) => (c as usize, w as usize),
-        };
+        // WL = 0 means 256 (CL = 0 is just 0: filling with no data read; dma/vif/stcycl)
+        let cl = (self.cycle & 0xFF) as usize;
+        let wl = match (self.cycle >> 8) & 0xFF { 0 => 256, w => w as usize };
         // how many vectors come from the stream (fewer than are written, when filling)
         let reads = if wl <= cl { num } else { cl * (num / wl) + (num % wl).min(cl) };
         let bits = if vn == 4 && vl == 3 { 16 } else { (32 >> vl) * vn };
         let words = (reads * bits).div_ceil(32);
-        if !self.have(words) { return Step::Wait; }
+        if !self.have(words) {
+            self.num = num as u32;
+            return Step::Wait;
+        }
         let data = self.take(words);
         let bytes: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
         let size = bits / 8;
@@ -356,7 +379,7 @@ impl Vif {
             let qaddr = if cl >= wl { addr as usize + (i / wl) * cl + pos } else { addr as usize + i };
             let has_data = pos < cl;
             let input = if has_data {
-                let v = decode(&bytes[next * size..next * size + size], vn, vl, unsigned);
+                let v = decode(&bytes[next * size..], vn, vl, unsigned);
                 next += 1;
                 Some(v)
             } else {
@@ -372,6 +395,9 @@ impl Vif {
                         match self.mode {
                             1 => v = v.wrapping_add(self.row[f]),
                             2 => { self.row[f] = self.row[f].wrapping_add(v); v = self.row[f] }
+                            // mode 3 isn't in the manual: the Row registers keep the numbers
+                            // (dma/vif/stmod)
+                            3 => self.row[f] = v,
                             _ => {}
                         }
                         out[f] = v;
@@ -390,7 +416,11 @@ impl Vif {
     }
 }
 
-/// Decode one packed vector into up to four 32-bit fields (None = not given by this format).
+/// Decode one packed vector (at the start of `b`, which runs on to the end of the command's
+/// data) into four 32-bit fields (None = left alone).
+///
+/// As a real VIF does (ps2autotests dma/vif/unpack): V2 repeats x and y into z and w, and V3's
+/// w is the number that follows in the stream (0 past the end of the data).
 fn decode(b: &[u8], vn: usize, vl: usize, unsigned: bool) -> [Option<u32>; 4] {
     if vn == 4 && vl == 3 {
         // V4-5: RGBA 5:5:5:1, each widened to 8 bits
@@ -398,6 +428,8 @@ fn decode(b: &[u8], vn: usize, vl: usize, unsigned: bool) -> [Option<u32>; 4] {
         return [Some((v & 0x1F) << 3), Some(((v >> 5) & 0x1F) << 3), Some(((v >> 10) & 0x1F) << 3), Some((v >> 15) << 7)];
     }
     let one = |n: usize| -> u32 {
+        let width = 4 >> vl;
+        if n * width + width > b.len() { return 0; }
         match vl {
             0 => u32::from_le_bytes(b[4 * n..4 * n + 4].try_into().unwrap()),
             1 => {
@@ -409,8 +441,8 @@ fn decode(b: &[u8], vn: usize, vl: usize, unsigned: bool) -> [Option<u32>; 4] {
     };
     match vn {
         1 => [Some(one(0)); 4], // S: one number into all four fields
-        2 => [Some(one(0)), Some(one(1)), None, None],
-        3 => [Some(one(0)), Some(one(1)), Some(one(2)), None],
+        2 => [Some(one(0)), Some(one(1)), Some(one(0)), Some(one(1))],
+        3 => [Some(one(0)), Some(one(1)), Some(one(2)), Some(one(3))],
         _ => [Some(one(0)), Some(one(1)), Some(one(2)), Some(one(3))],
     }
 }
