@@ -456,16 +456,21 @@ fn eret_goes_back_and_clears_exl() {
 
 #[test]
 fn a_timer_interrupt_reaches_the_cpu() {
-    let mut t = T::new(&[NOP; 8]);
+    let mut t = T::new(&[NOP; 32]);
     // interrupts on: IE + EIE + IM2 (the INTC line), handlers in RAM
     t.ee.cop0.regs[STATUS] = STATUS_IE | STATUS_EIE | (1 << 10);
     t.bus.io.write32(0x1000_F010, 1 << 9); // INTC: let timer 0 through
     t.bus.io.write32(0x1000_0000, 0xFFFF); // T0_COUNT: just about to overflow
     t.bus.io.write32(0x1000_0010, 0x80 | 0x200); // on, interrupt on overflow
-    for _ in 0..3 { t.ee.step(&mut t.bus).unwrap(); t.bus.io.tick(1); }
+    // the timer overflows after the first instruction; the EE takes the interrupt
+    // IRQ_LATENCY instructions later
+    let n = 3 + super::IRQ_LATENCY;
+    for _ in 0..n - 1 { t.ee.step(&mut t.bus).unwrap(); t.bus.io.tick(1); }
+    assert_ne!(t.ee.pc, 0x8000_0200, "not yet");
+    t.ee.step(&mut t.bus).unwrap();
     assert_eq!(t.ee.pc, 0x8000_0200, "interrupts have their own handler on the R5900");
     assert_eq!(t.ee.cop0.regs[CAUSE] & 0x7C, 0);
-    assert_eq!(t.ee.cop0.regs[EPC], CODE + 8);
+    assert_eq!(t.ee.cop0.regs[EPC], CODE + 4 * (n - 1));
 }
 
 #[test]

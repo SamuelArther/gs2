@@ -21,6 +21,14 @@ use crate::bus::Bus;
 pub use cop0::Cop0;
 use std::fmt;
 
+/// How many instructions go by between an interrupt line rising (and being allowed) and the
+/// EE taking the interrupt. On the real thing the INTC's signal takes a few cycles to reach the
+/// core, and an uncached read of a hardware register stalls it for many more; a program
+/// polling INTC_STAT with interrupts on (GTA III waits for VBLANK like that) still sees the
+/// bit before the kernel's handler clears it. Taking interrupts at once made such loops wait
+/// for ever.
+const IRQ_LATENCY: u32 = 8;
+
 /// Why the CPU had to stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
@@ -84,6 +92,8 @@ pub struct Ee {
     in_delay: bool,
     /// The instruction that just ran was a branch or jump, so the next one is a delay slot.
     branched: bool,
+    /// how many instructions an interrupt has been waiting (see `IRQ_LATENCY`)
+    irq_wait: u32,
     /// HI and LO, where multiply and divide put their answers. These are 128 bits too: the low
     /// half is the normal HI/LO, the high half is "HI1/LO1" for the R5900's second multiplier.
     pub hi: u128,
@@ -118,6 +128,7 @@ impl Ee {
             cur_pc: 0xBFC0_0000,
             in_delay: false,
             branched: false,
+            irq_wait: 0,
             hi: 0,
             lo: 0,
             sa: 0,
@@ -174,7 +185,9 @@ impl Ee {
         // Interrupts: the INTC is wired to interrupt line 0, the DMAC to line 1.
         // (Never right before a delay slot: the branch and its slot go together.)
         self.cop0.set_interrupt_lines(bus.io.int0(), bus.dmac.int1());
-        if !self.branched && self.cop0.interrupt_pending() {
+        let pending = self.cop0.interrupt_pending();
+        self.irq_wait = if pending { self.irq_wait.saturating_add(1) } else { 0 };
+        if !self.branched && pending && self.irq_wait > IRQ_LATENCY {
             self.cur_pc = self.pc;
             self.in_delay = false;
             self.exception(Exception::Interrupt);

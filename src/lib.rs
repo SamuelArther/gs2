@@ -6,6 +6,7 @@ pub mod ee;
 pub mod gif;
 pub mod gs;
 pub mod io;
+pub mod ipu;
 pub mod iop;
 pub mod iso;
 pub mod png;

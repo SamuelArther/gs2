@@ -12,8 +12,9 @@ Mode7 (SNES), PSXP (PS1) and NUS0 (N64).
 > and "Sony Computer Entertainment", as on a real PS2 (`--screenshot` saves the picture). With a disc image (`--disc`) and `--fast-boot`, GTA III starts: its program
 > loads from the disc, it restarts the IOP with the disc's own kernel and modules (all read
 > through the emulated CDVD drive), loads its pad, sound and memory card drivers, starts the
-> sound chip (SPU2), and gets as far as its intro movies, which need the MPEG decoder (IPU).
-> No sound comes out yet.
+> sound chip (SPU2), and plays its intro movie (the Rockstar Games logo), decoded by the
+> emulated MPEG decoder (IPU) and drawn by the GS. No sound comes out yet, and there are no
+> controllers, so it can't be played yet.
 
 ## The goal
 
@@ -127,11 +128,16 @@ just as the menu would after its animation. From there it's all the game and the
 2. It loads SIO2MAN, PADMAN, LIBSD, SDRDRV, MCMAN and MCSERV from `cdrom0:\SYSTEM\`.
 3. The sound library starts up the SPU2 (waiting for STATX to say no DMA is going on) and keys
    every voice on once.
-4. About 360 million instructions in, the game starts its intro movies: it feeds the IPU (the
-   MPEG-2 decoder) and waits for it, and the IPU isn't there yet. Next: the IPU.
+4. About 360 million instructions in, the game starts its intro movie. The EE reads the
+   MPEG-2 headers with the IPU's FDEC/VDEC, has it decode each macroblock with BDEC (into
+   scratchpad, through DMA channels 4 and 3), does the motion compensation itself, then has
+   the IPU turn whole frames into RGB with CSC, which it sends to the GS. The display comes on
+   at about 450 million: a green grid, "RAM OK / ROM OK", then the Rockstar Games logo.
+   (The game waits for each VBLANK by reading INTC_STAT in a loop with interrupts on, which
+   only works because a real EE takes an interrupt a few cycles late.)
 
 Without fast boot, OSDSYS reads the drive's clock every second but never asks what disc is in
-(it doesn't get that far without a GS and SPU2 yet).
+(not looked into yet).
 
 The IOP's text is collected by watching its modules call IOMAN's `write` to stdout (and the
 kernel's `Kprintf`) through their import tables: that's the same text a PS2 development kit
@@ -184,6 +190,12 @@ The CPU tests hand-assemble a few instructions each and check the answers:
   a CLUT, transfers in 32/24/4-bit and local to local, the GIF's PACKED conversions (Q from ST,
   XYZF2's Z and F, ADC, A+D), SIGNAL/FINISH/VSYNC and IMR, and the picture from a display
   circuit. A PNG writer (CRC-32 and Adler-32 checked against known values).
+- IPU: every VLC table is prefix-free (and the DCT tables use every code they should), FDEC
+  peeks without using bits, VDEC's results (length and value), a command waiting for its data,
+  BDEC on an intra macroblock (DC prediction from block to block, where each block lands,
+  finding the start code after it) and a non-intra one (coded block pattern, the first
+  coefficient's short code), IDEC on a two-macroblock slice (a new quantiser, colour
+  conversion), CSC to RGB16, SETVQ and PACK to 4-bit indexes, the alpha thresholds.
 - ISO 9660 and ELF: finding files in directories, SYSTEM.CNF's BOOT2, an ELF's loadable pieces.
 - EE DMAC: a bus clock per quadword and per tag, every chain tag (CALL/RET nesting, TIE, chains
   started with QWC), slice channels taking turns, a busy VIF filling its FIFO and holding its
@@ -196,7 +208,8 @@ and OSDSYS's boot animation running on VU0, VU1, VIF1, the GIF and the GS for a 
 instructions (checking the words "Sony Computer Entertainment" are on the screen).
 They skip themselves if there's no BIOS. One more (`tests/disc.rs`) fast-boots GTA III, if
 there's an image of it in `~/Games/PS2` (or one named by `GS2_DISC`), and checks the game
-reboots the IOP from the disc and loads its drivers.
+reboots the IOP from the disc, loads its drivers, and plays its intro movie (checking the
+picture for the movie's green lines).
 
 ## What's there so far
 
@@ -207,7 +220,7 @@ reboots the IOP from the disc and loads its drivers.
 | VU0, VU1 | The two vector units (VU0 also as the EE's "COP2") | Done: every instruction, micro mode with the real pipeline timing, macro mode (no pipeline timing yet) |
 | VIF0, VIF1 | Unpack data into the VUs' memories and start their programs | Every VIFcode; finish at once (no stalls yet), VIF1 can't read back from the GS yet |
 | GIF | The way into the GS (PATH1/2/3) | Path arbitration (a path keeps the GIF until its packet's EOP), MSKPATH3/M3R, XGKICK wrapping; PACKED/REGLIST/IMAGE unpacked into GS register writes |
-| EE DMAC | 10 channels | All of them, with timing: a quadword per bus clock, 8-quadword slices for VIF/GIF/IPU, bursts for SIF/scratchpad, source and destination chains, interleave, MFIFO, stall control, D_PCR, BC0F/BC0T. Devices that can't take more make their channel wait. (The IPU and SIF2 aren't there: what's sent to them is dropped) |
+| EE DMAC | 10 channels | All of them, with timing: a quadword per bus clock, 8-quadword slices for VIF/GIF/IPU, bursts for SIF/scratchpad, source and destination chains, interleave, MFIFO, stall control, D_PCR, BC0F/BC0T. Devices that can't take more make their channel wait. (SIF2 isn't there: what's sent to it is dropped) |
 | Memory, TLB | 32 MB RAM, 4 MB BIOS, 16 KB scratchpad; the EE's 48-entry TLB | Done: every page size, ASIDs, the scratchpad entry, refill/invalid/modified exceptions, TLBWR's Random, ERL |
 | Timers, INTC, RAM setup | The bits of hardware the BIOS sets up first | Working enough for the BIOS (+ VBLANK interrupts) |
 | IOP core | LSI R3000A (MIPS I, the PS1's CPU), 36.864 MHz: one instruction for every 8 of the EE's | Done: every MIPS I instruction, load delays, COP0, exceptions, interrupts |
@@ -220,7 +233,7 @@ reboots the IOP from the disc and loads its drivers.
 | SPU2 | Sound: two cores of 24 voices, 2 MB of sound memory | Registers, sound memory, the data port, DMA (channels 4 and 7) with timing, AutoDMA, interrupts by address (IRQ 9), STATX, voices (key on/off, ADPCM blocks at their pitch, loop flags, ENDX, ADSR, NAX). Not yet: volume slides, mixing, echo, sound out |
 | USB, DEV9 | ... | Stubs that look idle |
 | GS | Drawing: 4 MB of its own memory, two drawing contexts, the display circuits | Every memory format's layout (32/24/16/16S, 8/4-bit and their H/HL/HH forms, the Z formats), image transfers host to local and local to local, points/lines/triangles/strips/fans/sprites with the top-left rule, Gouraud shading, textures (all formats, CLUT with CSM1/CSM2/CSA, TEXA, wrap modes, bilinear), TFX, fog, alpha/destination-alpha/depth tests, blending, PABE, FBA, dithering, FBMSK/ZMSK, SCANMSK, SIGNAL/FINISH/LABEL and VSYNC interrupts, the picture from display circuit 1 or 2. Not yet: mipmapping, antialiasing, local-to-host transfers, the two circuits blended, HSYNC |
-| IPU | MPEG decoding | Registers remembered, nothing decoded yet |
+| IPU | MPEG-1/2 decoding | All ten commands: BCLR, IDEC (a slice to RGB), BDEC (a macroblock to RAW16, intra or not, frame or field DCT), VDEC (address increment, macroblock types for I/P/B/D pictures, motion codes, dual-prime vectors), FDEC, SETIQ, SETVQ, CSC, PACK (RGB16 or 4-bit indexes by vector quantisation), SETTH; VLC tables from ISO 13818-2 (both DCT tables, escapes in both MPEG-1 and MPEG-2 form), inverse quantisation with mismatch control (or MPEG-1's oddification), the alternate scan, non-linear quantiser scale, an exact floating-point inverse DCT, the manual's integer colour conversion, dither and alpha thresholds; IPU_BP/IPU_TOP, start code (SCD) and error (ECD) flags, the interrupt. A command short of data waits for DMA. Not yet: the time commands take |
 
 What's different about the PS2's IOP compared with a PS1 (all in `src/iop/`): PRId says 0x1F;
 there's no GTE; three extra 32-bit timers; six extra DMA channels (SIF0/1, SPU2 core 1, DEV9,
@@ -242,10 +255,9 @@ is in the order those three need things:
 | ~~5~~ | ~~GS~~ | Done: OSDSYS's boot animation is drawn |
 | ~~6~~ | ~~IOP reboot with the game's modules~~ | Done: GTA III's IOPRP image and modules |
 | ~~6b~~ | ~~SPU2 (registers, memory, DMA, IRQ)~~ | Done (the mixing and sound out come with item 8) |
-| 6c | IPU | GTA III's intro movies come first |
+| ~~6c~~ | ~~IPU~~ | Done: GTA III's intro movie plays |
 | 7 | SIF RPC under load + CDVD streaming | The GTAs stream the city, cars and radio from the disc all the time |
 | 8 | SPU2 + ADPCM streaming | Radio stations, voices and sound effects |
-| 9 | IPU | The intro movies (MPEG-2) |
 | 10 | Pads, then memory cards (SIO2 with devices) | Playing, then saving |
 | 11 | Cycle timing on both CPUs | The GTAs are sensitive to EE/IOP/VU timing |
 

@@ -25,6 +25,7 @@ use crate::dmac::Dmac;
 use crate::ee::tlb::Tlb;
 use crate::gif::Gif;
 use crate::io::{Access, Io};
+use crate::ipu::Ipu;
 use crate::iop::io::IopIo;
 use crate::sif::Sif;
 use crate::vif::Vif;
@@ -61,6 +62,8 @@ pub struct Bus {
     pub vif1: Vif,
     pub gif: Gif,
     pub dmac: Dmac,
+    /// the picture decoder
+    pub ipu: Ipu,
     /// the EE's TLB, as a table of pages (the entries themselves are in COP0)
     pub tlb: Tlb,
     pub io: Io,
@@ -87,6 +90,7 @@ impl Bus {
             vif1: Vif::new(1),
             gif: Gif::new(),
             dmac: Dmac::new(),
+            ipu: Ipu::new(),
             tlb: Tlb::new(),
             io: Io::new(),
             iop_scratch: vec![0; IOP_SCRATCH_SIZE],
@@ -254,6 +258,8 @@ impl Bus {
         if std::mem::take(&mut self.vif1.interrupt) { self.io.intc_stat |= 1 << 5; }
         // the GS: SIGNAL, FINISH, VSYNC... (INTC 0)
         if std::mem::take(&mut self.gif.gs.irq) { self.io.intc_stat |= 1; }
+        // the IPU finishing a command (INTC 8)
+        if std::mem::take(&mut self.ipu.irq) { self.io.intc_stat |= 1 << 8; }
     }
 
     /// The GIF's registers (0x1000_3000), the VIFs' (0x1000_3800 / 0x1000_3C00), their FIFOs
@@ -267,6 +273,7 @@ impl Bus {
             // the FIFOs can't be read (VIF1's can, for reading back from the GS: nothing there)
             0x1000_4000..=0x1000_6FFF => 0,
             _ if Dmac::owns(p) => self.dmac.read(p),
+            _ if Ipu::owns(p) => self.ipu.read32(p),
             _ => return None,
         })
     }
@@ -281,6 +288,7 @@ impl Bus {
             0x1000_5000..=0x1000_5FFF => self.vif1.fifo_write32(p, v),
             0x1000_6000..=0x1000_6FFF => self.gif.fifo_write32(p, v),
             _ if Dmac::owns(p) => self.dmac.write(p, v),
+            _ if Ipu::owns(p) => self.ipu.write32(p, v),
             _ => return false,
         }
         true

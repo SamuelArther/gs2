@@ -2,7 +2,8 @@
 //! by GS2_DISC) with fast boot, and check how far it gets: the game's program loads from the
 //! disc, restarts the IOP with the disc's own IOP kernel and modules (read through the CDVD
 //! drive and IOP DMA channel 3), loads its pad, sound and memory card drivers, starts the sound
-//! chip (SPU2), and starts working the IPU (the MPEG decoder, for its intro movies).
+//! chip (SPU2), and plays its intro movie: the IPU decodes the MPEG video, and the GS shows it
+//! (the green grid of the Rockstar logo animation).
 //! Skips (and says so) when there's no BIOS or no disc image.
 
 use gs2::ps2::Ps2;
@@ -17,17 +18,24 @@ fn disc() -> Option<PathBuf> {
 }
 
 #[test]
-fn gta3_fast_boots_loads_its_iop_modules_from_the_disc_and_starts_sound() {
+fn gta3_fast_boots_loads_its_iop_modules_from_the_disc_and_plays_its_intro_movie() {
     let Ok(bios) = gs2::bios::load(None) else { return eprintln!("skipping: no BIOS") };
     let Some(iso) = disc() else { return eprintln!("skipping: no GTA III disc image") };
     let mut ps2 = Ps2::new(bios.rom);
     ps2.quiet();
     ps2.insert_disc(&iso).unwrap();
     ps2.fast_boot = true;
-    let ipu = |p: &Ps2| p.bus.io.touches.get(&0x1000_2010).copied().unwrap_or(0);
-    for i in 0..600_000_000u64 {
+    // pale green on black: the movie's lines and letters
+    let green = |p: &Ps2| p.bus.gif.gs.picture().map_or(0, |(_, _, px)| {
+        px.iter().filter(|&&c| { let (r, g) = (c & 0xFF, c >> 8 & 0xFF); g > 120 && g > r + 20 }).count()
+    });
+    let mut seen = 0;
+    for i in 1..=1_200_000_000u64 {
         ps2.step().unwrap();
-        if i % 100_000 == 0 && ipu(&ps2) > 1000 { break; }
+        if i % 50_000_000 == 0 {
+            seen = green(&ps2);
+            if seen > 3000 { break; }
+        }
     }
     let note = ps2.boot_note.clone().unwrap_or_default();
     assert!(note.starts_with("fast boot: cdrom0:\\SLUS_200.62;1"), "{note}");
@@ -39,5 +47,7 @@ fn gta3_fast_boots_loads_its_iop_modules_from_the_disc_and_starts_sound() {
     assert!(ps2.bus.iop_io.cdvd.sectors_read > 100, "only {} sectors read", ps2.bus.iop_io.cdvd.sectors_read);
     // the sound library starts the SPU2 (waiting for its STATX) and keys every voice on once
     assert_eq!(ps2.bus.iop_io.spu2.key_ons, [24, 24]);
-    assert!(ipu(&ps2) > 1000, "the game didn't get to the IPU");
+    let ipu = &ps2.bus.ipu;
+    assert!(ipu.macroblocks[1] > 10_000 && ipu.macroblocks[2] > 10_000, "IPU macroblocks (IDEC, BDEC, CSC, PACK): {:?}", ipu.macroblocks);
+    assert!(seen > 3000, "no movie on the screen ({seen} green pixels)");
 }

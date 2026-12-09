@@ -146,7 +146,7 @@ pub struct Dmac {
     pub moved: [u64; CHANNELS],
     /// bus clocks spent moving things
     pub busy_clocks: u64,
-    /// quadwords sent to devices GS2 doesn't have yet (the IPU, SIF2), which are dropped
+    /// quadwords sent to devices GS2 doesn't have yet (SIF2), which are dropped
     pub dropped: u64,
     /// transfers GS2 can't do yet (VIF1 reading back from the GS), finished at once
     pub skipped: u64,
@@ -361,7 +361,7 @@ impl Bus {
         // do anything this clock, and that's the usual state of SIF0, which waits all the time)
         let mut maybe = self.dmac.running;
         if maybe & (1 << 5) != 0 && self.sif.fifo0.len() < 4 { maybe &= !(1 << 5); }
-        maybe &= !(1 << 3);
+        if maybe & (1 << 3) != 0 && self.ipu.out.is_empty() { maybe &= !(1 << 3); }
         if maybe & (1 << 7) != 0 && self.dmac.ch[7].chcr & DIR == 0 { maybe &= !(1 << 7); }
         if maybe == 0 {
             self.dmac.current = None;
@@ -419,6 +419,7 @@ impl Bus {
             0 => !self.vif0.blocked() || self.vif0.fifo.len() + words <= 32,
             1 => !self.vif1.blocked() || self.vif1.fifo.len() + words <= 64,
             2 => self.gif.free_for(3),
+            4 => self.ipu.wants_input(),
             6 => self.sif.fifo1.len() + words <= FIFO_WORDS,
             _ => true,
         }
@@ -430,6 +431,7 @@ impl Bus {
             0 => self.vif0.push_qword(q),
             1 => self.vif1.push_qword(q),
             2 => self.gif.write_from(3, crate::vu::to128(q)),
+            4 => self.ipu.push_input(q),
             6 => {
                 self.sif.fifo1.extend(q);
                 self.sif.words_to_iop += 4;
@@ -439,7 +441,7 @@ impl Bus {
                 self.spr_write(s, q);
                 self.dmac.ch[9].sadr = (s + 16) & 0x3FF0;
             }
-            // the IPU and SIF2 aren't here yet
+            // SIF2 isn't here yet
             _ => self.dmac.dropped += 1,
         }
     }
@@ -456,7 +458,8 @@ impl Bus {
                 self.dmac.ch[8].sadr = (s + 16) & 0x3FF0;
                 Some(self.spr_read(s))
             }
-            // nothing from the IPU or SIF2 yet
+            3 => self.ipu.pop_output(),
+            // nothing from SIF2 yet
             _ => None,
         }
     }
