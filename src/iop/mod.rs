@@ -25,6 +25,7 @@
 pub mod cdvd;
 pub mod pad;
 pub mod io;
+pub mod memcard;
 pub mod sio2;
 pub mod spu2;
 mod tty;

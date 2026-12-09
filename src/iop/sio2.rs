@@ -2,8 +2,8 @@
 //!
 //! Each of the two ports has a controller and a memory card on it, side by side; the first byte
 //! of a command says which it's for (0x01 controller, 0x81 memory card, 0x21 multitap, 0x61
-//! infrared). A DualShock 2 is plugged into the first controller port (see `pad.rs`); there
-//! are no memory cards yet.
+//! infrared). A DualShock 2 is plugged into the first controller port (see `pad.rs`); memory
+//! cards go in `memcards` (see `memcard.rs`).
 //! A transfer runs each command in SEND3 in turn: its bytes go from FIFOIN to the device on
 //! its port, and the device's answer goes into FIFOOUT. Where nothing answers, the bytes are
 //! all 0xFF (nothing drives the line) and RECV1 says "not connected". Transfers finish at
@@ -25,6 +25,7 @@
 //!
 //! A finished transfer raises IRQ 17.
 
+use super::memcard::Memcard;
 use super::pad::Pad;
 use std::collections::VecDeque;
 
@@ -49,6 +50,8 @@ pub struct Sio2 {
     pub transfers: u64,
     /// the controllers in ports 0 and 1
     pub pads: [Option<Pad>; 2],
+    /// the memory cards in slots 1 and 2
+    pub memcards: [Option<Memcard>; 2],
     /// the last few commands (SEND3, the bytes sent), for looking at
     pub recent: VecDeque<(u32, Vec<u8>)>,
     /// started, and waiting for the bytes to send (SIO2in DMA brings them after the start)
@@ -74,6 +77,7 @@ impl Default for Sio2 {
             finished: false,
             transfers: 0,
             pads: [Some(Pad::new()), None],
+            memcards: [None, None],
             recent: VecDeque::new(),
             pending: false,
             dma_block: 0,
@@ -151,6 +155,7 @@ impl Sio2 {
             self.recent.push_back((cmd, out.clone()));
             let answer = match out.first() {
                 Some(0x01) => self.pads[port].as_mut().and_then(|p| p.exchange(&out)),
+                Some(0x81) => self.memcards[port].as_mut().and_then(|c| c.exchange(&out)),
                 _ => None,
             };
             match answer {
