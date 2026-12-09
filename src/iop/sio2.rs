@@ -1,7 +1,9 @@
 //! SIO2: the IOP's serial port for controllers, memory cards, the multitap and the IR remote.
 //!
-//! Ports 0 and 1 are the two controller ports, 2 and 3 the two memory card slots. A DualShock 2
-//! is plugged into the first controller port (see `pad.rs`); there are no memory cards yet.
+//! Each of the two ports has a controller and a memory card on it, side by side; the first byte
+//! of a command says which it's for (0x01 controller, 0x81 memory card, 0x21 multitap, 0x61
+//! infrared). A DualShock 2 is plugged into the first controller port (see `pad.rs`); there
+//! are no memory cards yet.
 //! A transfer runs each command in SEND3 in turn: its bytes go from FIFOIN to the device on
 //! its port, and the device's answer goes into FIFOOUT. Where nothing answers, the bytes are
 //! all 0xFF (nothing drives the line) and RECV1 says "not connected". Transfers finish at
@@ -11,7 +13,7 @@
 //!
 //! | Address | Name | What it is |
 //! | --- | --- | --- |
-//! | 0x1F808200 | SEND3 | up to 16 commands. Bits 0-1 = port, bits 18-24 = length in bytes |
+//! | 0x1F808200 | SEND3 | up to 16 commands. Bit 0 = port, bits 18-24 = length in bytes |
 //! | 0x1F808240 | SEND1/SEND2 | per-port settings |
 //! | 0x1F808260 | FIFOIN | bytes going out (the SIO2in DMA channel, 11, writes here) |
 //! | 0x1F808264 | FIFOOUT | bytes that came back (the SIO2out DMA channel, 12, reads here) |
@@ -51,6 +53,10 @@ pub struct Sio2 {
     pub recent: VecDeque<(u32, Vec<u8>)>,
     /// started, and waiting for the bytes to send (SIO2in DMA brings them after the start)
     pending: bool,
+    /// when SIO2in DMA brings the bytes, each command gets a whole DMA block of them (its
+    /// bytes, then padding), and its answer is padded to a block too: the block size in
+    /// bytes (0 = the bytes were written one at a time)
+    pub dma_block: usize,
 }
 
 impl Default for Sio2 {
@@ -70,6 +76,7 @@ impl Default for Sio2 {
             pads: [Some(Pad::new()), None],
             recent: VecDeque::new(),
             pending: false,
+            dma_block: 0,
         }
     }
 }
@@ -106,6 +113,7 @@ impl Sio2 {
                 if value & 1 == 0 && value & 0xC != 0 {
                     self.fifo_in.clear();
                     self.fifo_out.clear();
+                    self.dma_block = 0;
                 }
                 self.ctrl = value & !1;
                 if value & 1 != 0 {
@@ -122,7 +130,7 @@ impl Sio2 {
     /// If a transfer was started and all its bytes are here, run it.
     pub fn try_transfer(&mut self) {
         if !self.pending { return; }
-        let need: usize = self.send3.iter().take_while(|&&c| c != 0).map(|&c| ((c >> 18) & 0x1FF) as usize).sum();
+        let need: usize = self.send3.iter().take_while(|&&c| c != 0).map(|&c| self.dma_block.max(((c >> 18) & 0x1FF) as usize)).sum();
         if self.fifo_in.len() < need { return; }
         self.pending = false;
         self.transfer();
@@ -134,13 +142,15 @@ impl Sio2 {
         let mut connected = true;
         for cmd in self.send3 {
             if cmd == 0 { break; }
-            let port = (cmd & 3) as usize;
+            let port = (cmd & 1) as usize;
             let len = (cmd >> 18) & 0x1FF;
             let out: Vec<u8> = (0..len).map(|_| self.fifo_in.pop_front().unwrap_or(0)).collect();
+            // (a DMA block's padding)
+            for _ in len as usize..self.dma_block { self.fifo_in.pop_front(); }
             if self.recent.len() == 16 { self.recent.pop_front(); }
             self.recent.push_back((cmd, out.clone()));
-            let answer = match port {
-                0 | 1 => self.pads[port].as_mut().and_then(|p| p.exchange(&out)),
+            let answer = match out.first() {
+                Some(0x01) => self.pads[port].as_mut().and_then(|p| p.exchange(&out)),
                 _ => None,
             };
             match answer {
@@ -151,6 +161,7 @@ impl Sio2 {
                     self.fifo_out.extend(std::iter::repeat_n(0xFF, len as usize));
                 }
             }
+            for _ in len as usize..self.dma_block { self.fifo_out.push_back(0); }
         }
         self.recv1 = if connected { RECV1_CONNECTED } else { RECV1_NOTHING };
         self.recv2 = 0xF;
@@ -192,7 +203,7 @@ mod tests {
         assert_eq!(s.read(0x1F80_826C), RECV1_CONNECTED);
         let reply: Vec<u32> = (0..5).map(|_| s.read(0x1F80_8264)).collect();
         assert_eq!(reply, [0xFF, 0x41, 0x5A, 0xF7, 0xFF]);
-        // a multitap check on port 0 gets nothing back, nor does the card slot
+        // a multitap check on port 0 gets nothing back, nor does the empty card slot
         for (port, first) in [(0, 0x21), (2, 0x81)] {
             s.write(0x1F80_8200, (3 << 18) | port);
             for b in [first, 0x12, 0] { s.write(0x1F80_8260, b); }
@@ -200,5 +211,21 @@ mod tests {
             assert_eq!(s.read(0x1F80_826C), RECV1_NOTHING);
             assert_eq!((0..3).map(|_| s.read(0x1F80_8264)).collect::<Vec<_>>(), [0xFF; 3]);
         }
+    }
+
+    #[test]
+    fn with_dma_each_command_takes_and_answers_a_whole_block() {
+        let mut s = Sio2::default();
+        s.dma_block = 8;
+        s.write(0x1F80_8200, (5 << 18) | (5 << 8));
+        s.write(0x1F80_8204, (5 << 18) | (5 << 8) | 1);
+        s.write(0x1F80_8268, 1);
+        for b in [0x01, 0x42, 0, 0, 0, 0xEE, 0xEE, 0xEE, 0x01, 0x42, 0, 0, 0, 0xEE, 0xEE] { s.write(0x1F80_8260, b); }
+        assert!(!s.finished, "waits for the second block's last byte");
+        s.write(0x1F80_8260, 0xEE);
+        assert!(s.finished);
+        let out: Vec<u32> = (0..16).map(|_| s.read(0x1F80_8264)).collect();
+        assert_eq!(&out[..8], &[0xFF, 0x41, 0x5A, 0xFF, 0xFF, 0, 0, 0]);
+        assert_eq!(&out[8..13], &[0xFF; 5], "nothing in port 1");
     }
 }

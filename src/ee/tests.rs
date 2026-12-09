@@ -474,6 +474,21 @@ fn a_timer_interrupt_reaches_the_cpu() {
 }
 
 #[test]
+fn an_interrupt_that_waited_while_disabled_comes_as_soon_as_theyre_on() {
+    let mut t = T::new(&[NOP; 32]);
+    // IM2 on, but IE off: the timer interrupt waits
+    t.ee.cop0.regs[STATUS] = STATUS_EIE | (1 << 10);
+    t.bus.io.write32(0x1000_F010, 1 << 9);
+    t.bus.io.write32(0x1000_0000, 0xFFFF);
+    t.bus.io.write32(0x1000_0010, 0x80 | 0x200);
+    for _ in 0..20 { t.ee.step(&mut t.bus).unwrap(); t.bus.io.tick(1); }
+    assert_ne!(t.ee.pc, 0x8000_0200);
+    t.ee.cop0.regs[STATUS] |= STATUS_IE;
+    t.ee.step(&mut t.bus).unwrap();
+    assert_eq!(t.ee.pc, 0x8000_0200, "taken at once");
+}
+
+#[test]
 fn tlbwi_and_tlbr_round_trip() {
     let mtc0 = |rt: u32, rd: usize| i_op(0x10, 4, rt, 0) | (rd as u32) << 11;
     let mut t = T::new(&[

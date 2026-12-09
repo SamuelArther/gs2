@@ -21,8 +21,8 @@ use crate::bus::Bus;
 pub use cop0::Cop0;
 use std::fmt;
 
-/// How many instructions go by between an interrupt line rising (and being allowed) and the
-/// EE taking the interrupt. On the real thing the INTC's signal takes a few cycles to reach the
+/// How many instructions go by between an interrupt line rising and the EE taking the
+/// interrupt (if it's allowed by then). On the real thing the INTC's signal takes a few cycles to reach the
 /// core, and an uncached read of a hardware register stalls it for many more; a program
 /// polling INTC_STAT with interrupts on (GTA III waits for VBLANK like that) still sees the
 /// bit before the kernel's handler clears it. Taking interrupts at once made such loops wait
@@ -185,9 +185,11 @@ impl Ee {
         // Interrupts: the INTC is wired to interrupt line 0, the DMAC to line 1.
         // (Never right before a delay slot: the branch and its slot go together.)
         self.cop0.set_interrupt_lines(bus.io.int0(), bus.dmac.int1());
-        let pending = self.cop0.interrupt_pending();
-        self.irq_wait = if pending { self.irq_wait.saturating_add(1) } else { 0 };
-        if !self.branched && pending && self.irq_wait > IRQ_LATENCY {
+        // (the wait counts from the line rising, whether or not interrupts are allowed then:
+        // a program that turns them on takes one that's been waiting straight away)
+        let raised = self.cop0.regs[cop0::CAUSE] & self.cop0.regs[cop0::STATUS] & 0xFF00 != 0;
+        self.irq_wait = if raised { self.irq_wait.saturating_add(1) } else { 0 };
+        if !self.branched && self.cop0.interrupt_pending() && self.irq_wait > IRQ_LATENCY {
             self.cur_pc = self.pc;
             self.in_delay = false;
             self.exception(Exception::Interrupt);

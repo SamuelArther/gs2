@@ -402,6 +402,7 @@ impl Bus {
                 // CDVD: collects sectors from the drive's buffer as they're read (`cdvd_dma`)
                 3 => {}
                 11 => {
+                    self.iop_io.sio2.dma_block = (self.iop_io.dma.bcr[11] & 0xFFFF) as usize * 4;
                     for a in self.iop_dma_block_addresses(11) {
                         let w = u32::from_le_bytes(self.iop_ram[a..a + 4].try_into().unwrap());
                         self.iop_io.sio2.fifo_in.extend(w.to_le_bytes());
