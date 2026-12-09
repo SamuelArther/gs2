@@ -12,6 +12,7 @@
 //! antialiasing (AA1).
 
 use super::mem::{self, *};
+use super::raster::Raster;
 use super::{Gs, Vertex};
 
 /// A 16-bit colour (5:5:5:1) as RGBA8 (alpha 0x80 if its top bit is set).
@@ -23,6 +24,7 @@ fn to16(c: u32) -> u32 {
     ((c >> 3) & 0x1F) | ((c >> 11 & 0x1F) << 5) | ((c >> 19 & 0x1F) << 10) | ((c >> 31) << 15)
 }
 
+#[derive(Clone, PartialEq)]
 struct Tex {
     tbp: u32,
     tbw: u32,
@@ -46,7 +48,8 @@ struct Tex {
 }
 
 /// Everything about the current drawing settings a pixel needs.
-struct State {
+#[derive(Clone, PartialEq)]
+pub(super) struct State {
     fbp: u32,
     fbw: u32,
     fpsm: u32,
@@ -81,7 +84,7 @@ struct State {
 }
 
 impl State {
-    fn new(gs: &Gs) -> State {
+    pub(super) fn new(gs: &Gs) -> State {
         let a = gs.attrs();
         let c = (a >> 9 & 1) as usize;
         let r = &gs.regs;
@@ -199,23 +202,23 @@ fn mix2(a: &Attr, b: &Attr, t: f32) -> Attr {
     mix3(a, b, b, 1.0 - t, t, 0.0)
 }
 
-/// Draw a primitive (PRIM 0-6) from its vertices (the last one is the one that kicked it).
-pub fn primitive(gs: &mut Gs, prim: u32, v: &[Vertex]) {
-    let st = State::new(gs);
+/// Draw a primitive (PRIM 0-6) from its vertices (the last one is the one that kicked it),
+/// with the drawing settings `st`.
+pub(super) fn primitive(gs: &mut Raster, st: &State, prim: u32, v: &[Vertex]) {
     match prim {
-        0 => point(gs, &st, &v[0]),
-        1 | 2 => line(gs, &st, &v[0], &v[1]),
-        3..=5 => triangle(gs, &st, &v[0], &v[1], &v[2]),
-        _ => sprite(gs, &st, &v[0], &v[1]),
+        0 => point(gs, st, &v[0]),
+        1 | 2 => line(gs, st, &v[0], &v[1]),
+        3..=5 => triangle(gs, st, &v[0], &v[1], &v[2]),
+        _ => sprite(gs, st, &v[0], &v[1]),
     }
 }
 
-fn point(gs: &mut Gs, st: &State, v: &Vertex) {
+fn point(gs: &mut Raster, st: &State, v: &Vertex) {
     let a = attr(v, st.fst);
     shade(gs, st, (v.x + 8) >> 4, (v.y + 8) >> 4, &a);
 }
 
-fn line(gs: &mut Gs, st: &State, v0: &Vertex, v1: &Vertex) {
+fn line(gs: &mut Raster, st: &State, v0: &Vertex, v1: &Vertex) {
     let (a0, a1) = (attr(v0, st.fst), attr(v1, st.fst));
     let flat = attr(v1, st.fst);
     let (x0, y0, x1, y1) = (v0.x as f32 / 16.0, v0.y as f32 / 16.0, v1.x as f32 / 16.0, v1.y as f32 / 16.0);
@@ -228,7 +231,7 @@ fn line(gs: &mut Gs, st: &State, v0: &Vertex, v1: &Vertex) {
     }
 }
 
-fn triangle(gs: &mut Gs, st: &State, v0: &Vertex, v1: &Vertex, v2: &Vertex) {
+fn triangle(gs: &mut Raster, st: &State, v0: &Vertex, v1: &Vertex, v2: &Vertex) {
     let flat = attr(v2, st.fst);
     let (mut p0, mut p1, p2) = (v0, v1, v2);
     let edge = |a: &Vertex, b: &Vertex, x: i64, y: i64| (b.x - a.x) as i64 * (y - a.y as i64) - (b.y - a.y) as i64 * (x - a.x as i64);
@@ -264,7 +267,7 @@ fn triangle(gs: &mut Gs, st: &State, v0: &Vertex, v1: &Vertex, v2: &Vertex) {
     }
 }
 
-fn sprite(gs: &mut Gs, st: &State, v0: &Vertex, v1: &Vertex) {
+fn sprite(gs: &mut Raster, st: &State, v0: &Vertex, v1: &Vertex) {
     let (mut a0, mut a1) = (attr(v0, st.fst), attr(v1, st.fst));
     if !st.fst {
         // sprites aren't perspective: S/Q and T/Q at each corner, straight across
@@ -302,7 +305,7 @@ fn expand16(p: u32, tex: &Tex) -> [u32; 4] {
     [rgb & 0xFF, rgb >> 8 & 0xFF, rgb >> 16, a]
 }
 
-fn texel(gs: &Gs, tex: &Tex, u: i32, v: i32) -> [u32; 4] {
+fn texel(gs: &Raster, tex: &Tex, u: i32, v: i32) -> [u32; 4] {
     let wrap = |c: i32, size: i32, mode: u32, min: i32, max: i32| match mode {
         0 => c & (size - 1),
         1 => c.clamp(0, size - 1),
@@ -334,7 +337,7 @@ fn texel(gs: &Gs, tex: &Tex, u: i32, v: i32) -> [u32; 4] {
     }
 }
 
-fn sample(gs: &Gs, tex: &Tex, s: f32, t: f32, q: f32, fst: bool) -> [u32; 4] {
+fn sample(gs: &Raster, tex: &Tex, s: f32, t: f32, q: f32, fst: bool) -> [u32; 4] {
     let (u, v) = if fst { (s, t) } else { (s / q * tex.tw as f32, t / q * tex.th as f32) };
     if !tex.bilinear {
         return texel(gs, tex, u.floor() as i32, v.floor() as i32);
@@ -354,7 +357,7 @@ fn sample(gs: &Gs, tex: &Tex, s: f32, t: f32, q: f32, fst: bool) -> [u32; 4] {
 }
 
 /// One pixel through the whole pipeline.
-fn shade(gs: &mut Gs, st: &State, x: i32, y: i32, a: &Attr) {
+fn shade(gs: &mut Raster, st: &State, x: i32, y: i32, a: &Attr) {
     if x < st.scissor[0] || x > st.scissor[1] || y < st.scissor[2] || y > st.scissor[3] { return; }
     if st.scanmsk >= 2 && (y & 1) as u32 == st.scanmsk - 2 { return; }
     let (x, y) = (x as u32, y as u32);

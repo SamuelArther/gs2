@@ -59,6 +59,10 @@ gs2 --steps 100 --trace     print every EE instruction as it runs
 gs2 --trace-iop             print every IOP instruction as it runs (use a small --steps!)
 ```
 
+The GS draws on a second thread, so the rest of the PS2 keeps going while it does (anything
+that looks at its memory waits for the drawing first, so the result is the same either way).
+`GS2_GS_THREAD=0` draws on the same thread instead.
+
 GS2 runs in the terminal only. When it's done it says how far the BIOS got: where both CPUs
 are, how many instructions ran, the state of the SIF and the handshake, the hardware registers
 touched most, and everything both CPUs printed on their debug outputs. With the SCPH-30001 BIOS

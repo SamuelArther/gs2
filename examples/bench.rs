@@ -44,9 +44,9 @@ fn fingerprint(p: &Ps2) -> u64 {
         h.words(&[vu.q, vu.p, vu.i, vu.r, vu.mac, vu.status, vu.clip, vu.pc, vu.running as u32]);
         h.words(&[vu.cycle, vu.stalls, vu.pairs]);
     }
-    h.words(&b.gif.gs.vram);
+    h.words(&b.gif.gs.raster().vram);
     h.words(&b.gif.gs.regs);
-    h.words(&[b.gif.gs.pmode, b.gif.gs.smode1, b.gif.gs.smode2, b.gif.gs.csr, b.gif.gs.imr, b.gif.gs.prims, b.gif.gs.pixels, b.gif.gs.vsyncs]);
+    h.words(&[b.gif.gs.pmode, b.gif.gs.smode1, b.gif.gs.smode2, b.gif.gs.csr, b.gif.gs.imr, b.gif.gs.prims, b.gif.gs.raster().pixels, b.gif.gs.vsyncs]);
     h.words(&b.iop_io.spu2.ram);
     let e = &p.ee;
     h.words(&e.gpr);

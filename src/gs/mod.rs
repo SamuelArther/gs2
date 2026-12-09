@@ -12,12 +12,17 @@
 //!   DISPFB, DISPLAY, BGCOLOR), CSR (events: SIGNAL, FINISH, VSYNC...) and IMR (which events
 //!   interrupt the EE, through INTC line 0).
 //!
-//! Drawing is in `draw.rs`, the memory layout in `mem.rs`.
+//! Drawing is in `draw.rs`, the memory layout in `mem.rs`, and the work on the GS's memory
+//! (which can run on a second thread) in `raster.rs`.
 
 pub mod draw;
 pub mod mem;
+pub mod raster;
+
+use std::sync::MutexGuard;
 
 use mem::*;
+use raster::{Cmd, Raster, RasterHandle};
 
 /// A vertex as the GS keeps it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -48,27 +53,17 @@ struct Current {
     fog: u8,
 }
 
-/// An image transfer in progress (host to local memory).
-#[derive(Default)]
-struct Transfer {
-    active: bool,
-    x: u32,
-    y: u32,
-    /// bits waiting to become pixels
-    acc: u128,
-    nbits: u32,
-}
-
 pub struct Gs {
-    pub vram: Vec<u32>,
+    /// the GS's memory (and the CLUT), and the work on it: see `raster`
+    ras: RasterHandle,
+    /// the drawing settings last handed to it
+    sent_state: Option<draw::State>,
+    /// BITBLTBUF, TRXPOS and TRXREG last handed to it with image data
+    sent_trx: Option<[u64; 3]>,
     /// general registers, by address (0x00-0x7F)
     pub regs: [u64; 0x80],
     current: Current,
     queue: Vec<Vertex>,
-    transfer: Transfer,
-    /// the colour table buffer (CLUT): 512 16-bit entries, as the GS keeps it (a 32-bit
-    /// colour's low half at n, its high half at n + 256)
-    pub clut: [u16; 512],
     /// the CLUT base pointers CLD 2-5 compare against
     cbp0: u32,
     cbp1: u32,
@@ -87,9 +82,8 @@ pub struct Gs {
 
     /// an event the EE hasn't masked happened: interrupt (INTC line 0)
     pub irq: bool,
-    /// counts, for reports and tests
+    /// counts, for reports and tests (the pixels drawn are `raster().pixels`)
     pub prims: u64,
-    pub pixels: u64,
     pub vsyncs: u64,
 }
 
@@ -104,17 +98,23 @@ const CSR_VSINT: u64 = 1 << 3;
 const CSR_FIELD: u64 = 1 << 13;
 
 impl Gs {
-    pub fn new() -> Gs {
+    /// A GS that draws on a second thread unless `GS2_GS_THREAD=0`.
+    pub fn new() -> Gs { Gs::with_raster(RasterHandle::new()) }
+
+    /// A GS that draws on a second thread (`threaded`) or straight away.
+    pub fn with_thread(threaded: bool) -> Gs { Gs::with_raster(RasterHandle::with_thread(threaded)) }
+
+    fn with_raster(ras: RasterHandle) -> Gs {
         let mut regs = [0; 0x80];
         // PRMODECONT starts at 1: the attributes come from PRIM
         regs[0x1A] = 1;
         Gs {
-            vram: vec![0; WORDS],
+            ras,
+            sent_state: None,
+            sent_trx: None,
             regs,
             current: Current { q: 1.0, ..Current::default() },
             queue: Vec::with_capacity(4),
-            transfer: Transfer::default(),
-            clut: [0; 512],
             cbp0: 0,
             cbp1: 0,
             pmode: 0,
@@ -129,10 +129,13 @@ impl Gs {
             other_priv: Default::default(),
             irq: false,
             prims: 0,
-            pixels: 0,
             vsyncs: 0,
         }
     }
+
+    /// The GS's memory, the CLUT and the pixel count, once everything handed over so far has
+    /// been drawn.
+    pub fn raster(&self) -> MutexGuard<'_, Raster> { self.ras.raster() }
 
     // ---- privileged registers ----------------------------------------------------------
 
@@ -185,7 +188,7 @@ impl Gs {
     fn reset(&mut self) {
         self.csr = 0;
         self.queue.clear();
-        self.transfer = Transfer::default();
+        self.ras.push(Cmd::ResetTransfer);
     }
 
     /// An event: flag it in CSR and interrupt if IMR lets it (`bit` 0 SIGNAL, 1 FINISH, 3 VSYNC).
@@ -275,7 +278,11 @@ impl Gs {
                 self.tex0_written(t - 0x06);
             }
             0x3F => {} // TEXFLUSH
-            0x53 => self.start_transfer(),
+            0x53 => {
+                let r = &self.regs;
+                let cmd = Cmd::StartTransfer { dir: r[0x53] & 3, b: r[0x50], pos: r[0x51], r: r[0x52] };
+                self.ras.push(cmd);
+            }
             0x54 => self.image_data(v as u128, 64),
             // SIGNAL: SIGLBLID's ID, under the mask
             0x60 => {
@@ -314,8 +321,15 @@ impl Gs {
         let need = match prim { 0 => 1, 1 | 2 | 6 => 2, 7 => 1, _ => 3 };
         if self.queue.len() < need { return; }
         if kick && prim != 7 {
-            let q = self.queue.clone();
-            draw::primitive(self, prim as u32, &q);
+            // the drawing settings as they are now, handed over when they've changed
+            let st = draw::State::new(self);
+            if self.sent_state.as_ref() != Some(&st) {
+                self.sent_state = Some(st.clone());
+                self.ras.push(Cmd::State(Box::new(st)));
+            }
+            let mut v = [Vertex::default(); 3];
+            v[..need].copy_from_slice(&self.queue[..need]);
+            self.ras.push(Cmd::Prim { prim: prim as u32, v, n: need as u8 });
             self.prims += 1;
         }
         // what stays queued for the next vertex
@@ -348,100 +362,19 @@ impl Gs {
             5 => { let l = self.cbp1 != cbp; self.cbp1 = cbp; l }
             _ => false,
         };
-        if load { self.load_clut(t); }
-    }
-
-    fn load_clut(&mut self, t: u64) {
-        let psm = (t >> 20) as u32 & 0x3F;
-        let cbp = (t >> 37) as u32 & 0x3FFF;
-        let cpsm = (t >> 51) as u32 & 0xF;
-        let csm2 = (t >> 55) & 1 != 0;
-        let csa = (t >> 56) as usize & 0x1F;
-        let eight = matches!(psm, PSMT8 | PSMT8H);
-        let entries = if eight { 256 } else { 16 };
-        let cpsm = if cpsm == 0 { PSMCT32 } else if cpsm == 0xA { PSMCT16S } else { PSMCT16 };
-        let texclut = self.regs[0x1C];
-        for i in 0..entries {
-            let (x, y, bw) = if csm2 {
-                // CSM2: a line of 16-bit colours at (COU*16, COV) in a CBW-wide buffer
-                ((texclut >> 6 & 0x3F) as u32 * 16 + i, (texclut >> 12 & 0x3FF) as u32, (texclut & 0x3F) as u32)
-            } else if eight {
-                // CSM1: a 16x16 image, with entries 8-15 and 16-23 of every 32 swapped
-                let j = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
-                (j % 16, j / 16, 1)
-            } else {
-                (i % 8, i / 8, 1)
-            };
-            let c = mem::read(&self.vram, if csm2 { PSMCT16 } else { cpsm }, cbp, bw, x, y);
-            if cpsm == PSMCT32 && !csm2 {
-                let at = if eight { i as usize } else { (csa & 15) * 16 + i as usize };
-                self.clut[at] = c as u16;
-                self.clut[at + 256] = (c >> 16) as u16;
-            } else {
-                let at = if eight { i as usize } else { csa * 16 + i as usize };
-                self.clut[at & 511] = c as u16;
-            }
-        }
+        if load { self.ras.push(Cmd::Clut { t, texclut: self.regs[0x1C] }); }
     }
 
     // ---- image transfers ---------------------------------------------------------------
 
-    fn start_transfer(&mut self) {
-        let dir = self.regs[0x53] & 3;
-        let pos = self.regs[0x51];
-        match dir {
-            0 => {
-                self.transfer = Transfer { active: true, x: 0, y: 0, acc: 0, nbits: 0 };
-            }
-            // local to local: copy the rectangle now
-            2 => {
-                let b = self.regs[0x50];
-                let (sbp, sbw, spsm) = ((b & 0x3FFF) as u32, (b >> 16 & 0x3F) as u32, (b >> 24 & 0x3F) as u32);
-                let (dbp, dbw, dpsm) = ((b >> 32 & 0x3FFF) as u32, (b >> 48 & 0x3F) as u32, (b >> 56 & 0x3F) as u32);
-                let (sx, sy) = ((pos & 0x7FF) as u32, (pos >> 16 & 0x7FF) as u32);
-                let (dx, dy) = ((pos >> 32 & 0x7FF) as u32, (pos >> 48 & 0x7FF) as u32);
-                let r = self.regs[0x52];
-                let (w, h) = ((r & 0xFFF) as u32, (r >> 32 & 0xFFF) as u32);
-                for y in 0..h {
-                    for x in 0..w {
-                        let p = mem::read(&self.vram, spsm, sbp, sbw, sx + x, sy + y);
-                        mem::write(&mut self.vram, dpsm, dbp, dbw, dx + x, dy + y, p);
-                    }
-                }
-            }
-            // local to host (VIF1 reading back) isn't there yet; 3 = off
-            _ => self.transfer.active = false,
-        }
-    }
-
     /// Image data for a host-to-local transfer (`bits` of it: 64 from HWREG, 128 from IMAGE).
     pub fn image_data(&mut self, data: u128, bits: u32) {
-        if !self.transfer.active { return; }
-        let b = self.regs[0x50];
-        let (dbp, dbw, dpsm) = ((b >> 32 & 0x3FFF) as u32, (b >> 48 & 0x3F) as u32, (b >> 56 & 0x3F) as u32);
-        let pos = self.regs[0x51];
-        let (dx, dy) = ((pos >> 32 & 0x7FF) as u32, (pos >> 48 & 0x7FF) as u32);
-        let r = self.regs[0x52];
-        let (w, h) = ((r & 0xFFF) as u32, (r >> 32 & 0xFFF) as u32);
-        let bpp = mem::bits(dpsm);
-        // feed 64 bits at a time so the accumulator never overflows
-        for half in 0..bits / 64 {
-            let t = &mut self.transfer;
-            t.acc |= ((data >> (64 * half)) as u64 as u128) << t.nbits;
-            t.nbits += 64;
-            while self.transfer.nbits >= bpp {
-                let t = &mut self.transfer;
-                if t.y >= h || w == 0 { t.active = false; return; }
-                let p = (t.acc & ((1u128 << bpp) - 1)) as u32;
-                t.acc >>= bpp;
-                t.nbits -= bpp;
-                let (x, y) = (t.x, t.y);
-                t.x += 1;
-                if t.x >= w { t.x = 0; t.y += 1; }
-                mem::write(&mut self.vram, dpsm, dbp, dbw, dx + x, dy + y, p);
-            }
+        let trx = [self.regs[0x50], self.regs[0x51], self.regs[0x52]];
+        if self.sent_trx != Some(trx) {
+            self.sent_trx = Some(trx);
+            self.ras.push(Cmd::Trx(trx));
         }
-        if self.transfer.y >= h { self.transfer.active = false; }
+        self.ras.push_image(data, bits);
     }
 
     // ---- the picture -------------------------------------------------------------------
@@ -463,10 +396,11 @@ impl Gs {
         if w == 0 || h == 0 || w > 2048 || h > 2048 { return None; }
         let out_h = if field_mode { h * 2 } else { h };
         let mut px = Vec::with_capacity((w * out_h) as usize);
+        let ras = self.raster();
         for y in 0..out_h {
             let sy = if field_mode { y / 2 } else { y };
             for x in 0..w {
-                let p = mem::read(&self.vram, psm, fbp, fbw, dbx + x, dby + sy);
+                let p = mem::read(&ras.vram, psm, fbp, fbw, dbx + x, dby + sy);
                 px.push(match psm {
                     PSMCT16 | PSMCT16S => draw::from16(p) | 0xFF00_0000,
                     _ => p | 0xFF00_0000,
