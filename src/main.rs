@@ -1,6 +1,8 @@
 //! gs2: run the PS2 BIOS (and a disc) on GS2 and report how far it got. No window; the picture,
 //! sound and video can be saved to files.
 
+mod picker;
+
 use gs2::io::reg_name;
 use gs2::ps2::{Outcome, Ps2};
 use std::collections::BTreeSet;
@@ -9,7 +11,9 @@ use std::collections::BTreeSet;
 /// it's completely done).
 const BANNER: &str = concat!("GS2 ", env!("CARGO_PKG_VERSION"), " beta, part of fROM0. \u{a9} fROM0, Samuel Arther 2026");
 
-const USAGE: &str = "usage: gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--screenshot FILE.png] [--wav FILE.wav] [--video FILE.mp4] [--memcard FILE] [--no-memcard] [--press BUTTONS@WHEN]... [--steps N] [--trace] [--trace-iop]
+const USAGE: &str = "usage: gs2                  pick a game from your games folder (~/Games/PS2) and run it
+       gs2 romdir [FOLDER]  show (or change) where your games are
+       gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--screenshot FILE.png] [--wav FILE.wav] [--video FILE.mp4] [--memcard FILE] [--no-memcard] [--press BUTTONS@WHEN]... [--steps N] [--trace] [--trace-iop]
 
   --bios FILE   the PS2 BIOS to run (default: the 4 MB file in ~/.gs2/bios/); a copy
                 is kept in ~/.gs2/bios/ so it's found from then on
@@ -55,6 +59,16 @@ fn main() {
     let mut steps: u64 = 50_000_000;
     let mut trace = false;
     let mut trace_iop = false;
+    // just `gs2`: pick a game from your games folder and put it in the drive
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    match all.first().map(String::as_str) {
+        None => match picker::pick_game() {
+            Some(game) => disc = Some(game.to_string_lossy().into_owned()),
+            None => std::process::exit(2),
+        },
+        Some("romdir") => return picker::romdir_command(&all[1..]),
+        Some(_) => {}
+    }
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {

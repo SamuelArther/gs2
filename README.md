@@ -35,7 +35,9 @@ keeps a copy in `~/.gs2/bios/`, so it's found from then on even if the original 
 
 ```
 cargo build --release
-gs2                         boot the BIOS in ~/.gs2/bios/ for 50 million instructions
+gs2                         no game named: pick one from a list of your games
+gs2 romdir D:\Games\PS2      where that list comes from (just `gs2 romdir` shows it)
+gs2 --steps 50M             boot just the BIOS in ~/.gs2/bios/ (no disc) for 50 million instructions
 gs2 --bios FILE             boot that BIOS instead
 gs2 --steps N               run N instructions
 gs2 --disc GAME.iso         put a disc image in the drive
@@ -58,6 +60,10 @@ gs2 --steps 30G             how many instructions to run (default 50 million)
 gs2 --steps 100 --trace     print every EE instruction as it runs
 gs2 --trace-iop             print every IOP instruction as it runs (use a small --steps!)
 ```
+
+The games folder starts out as `~/Games/PS2` (`.iso` disc images) and is kept in
+`~/.gs2/config.json`. In the list, type a game's number to run it (like `gs2 --disc GAME.iso`),
+or part of its name to search.
 
 The GS draws on a second thread, so the rest of the PS2 keeps going while it does (anything
 that looks at its memory waits for the drawing first, so the result is the same either way).
