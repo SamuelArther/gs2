@@ -107,6 +107,8 @@ pub struct Vu {
     pub t_enable: bool,
     /// CMSAR0 (VU0) / CMSAR1 (VU1): where VCALLMSR / a CMSAR1 write starts a program, in pairs
     pub cmsar: u32,
+    /// where the last program started (in instruction pairs; for reports and checks)
+    pub started_at: u32,
     /// (VU0) control register 24, "reserved": keeps bits 2-3 and 10-11 of what's written
     pub ctrl24: u32,
     /// VU1: TOP and ITOP, set by VIF1 (read with XTOP / XITOP)
@@ -166,6 +168,7 @@ impl Vu {
             top: 0,
             itop: 0,
             gif_kicks: Vec::new(),
+            started_at: 0,
             error: None,
             vi_written: None,
             vi_before: None,

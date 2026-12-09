@@ -55,6 +55,7 @@ impl Vu {
     /// Start a micro program at `addr` (counted in instruction pairs, 8 bytes each).
     pub fn start(&mut self, addr: u32) {
         self.pc = (addr * 8) & self.code_mask() as u32;
+        self.started_at = self.pc / 8;
         self.running = true;
         self.branch_to = None;
         self.ending = false;
