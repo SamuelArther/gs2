@@ -43,6 +43,8 @@ gs2 --disc GAME.iso --fast-boot
                             start the disc's program straight away instead of the BIOS menu
 gs2 --screenshot FILE.png   save what's on the TV at the end (a PNG)
 gs2 --wav FILE.wav          save the sound that came out (48 kHz, 16-bit stereo)
+gs2 --video FILE.mp4        record what's on the TV (30 frames a second) with the sound
+                            (needs ffmpeg on your PATH)
 gs2 --memcard FILE          use that memory card image in slot 1 instead of
                             ~/.gs2/memcards/slot1.ps2 (made and formatted if it isn't there;
                             saved back at the end if the PS2 wrote to it)
@@ -50,6 +52,9 @@ gs2 --no-memcard            no memory card
 gs2 --press start@2.5G      hold buttons on the controller for a tenth of a second at that
                             many instructions (start select cross circle square triangle
                             up down left right l1 l2 l3 r1 r2 r3, joined with +)
+gs2 --press start+cross@25G/2s
+                            the same, held for 2 seconds
+gs2 --steps 30G             how many instructions to run (default 50 million)
 gs2 --steps 100 --trace     print every EE instruction as it runs
 gs2 --trace-iop             print every IOP instruction as it runs (use a small --steps!)
 ```

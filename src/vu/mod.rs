@@ -55,6 +55,7 @@ pub(crate) struct Busy {
     job: ops::Job,
 }
 
+#[derive(Clone)]
 pub struct Vu {
     /// 0 or 1
     pub id: u8,

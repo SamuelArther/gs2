@@ -1,4 +1,5 @@
-//! gs2: run the PS2 BIOS on GS2's EE and report how far it got. No window, no sound.
+//! gs2: run the PS2 BIOS (and a disc) on GS2 and report how far it got. No window; the picture,
+//! sound and video can be saved to files.
 
 use gs2::io::reg_name;
 use gs2::ps2::{Outcome, Ps2};
@@ -8,7 +9,7 @@ use std::collections::BTreeSet;
 /// it's completely done).
 const BANNER: &str = concat!("GS2 ", env!("CARGO_PKG_VERSION"), " beta, part of fROM0. \u{a9} fROM0, Samuel Arther 2026");
 
-const USAGE: &str = "usage: gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--screenshot FILE.png] [--wav FILE.wav] [--memcard FILE] [--no-memcard] [--press BUTTONS@WHEN]... [--steps N] [--trace] [--trace-iop]
+const USAGE: &str = "usage: gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--screenshot FILE.png] [--wav FILE.wav] [--video FILE.mp4] [--memcard FILE] [--no-memcard] [--press BUTTONS@WHEN]... [--steps N] [--trace] [--trace-iop]
 
   --bios FILE   the PS2 BIOS to run (default: the 4 MB file in ~/.gs2/bios/); a copy
                 is kept in ~/.gs2/bios/ so it's found from then on
@@ -19,16 +20,20 @@ const USAGE: &str = "usage: gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--scre
                 save what's on the TV at the end
   --wav FILE.wav
                 save what came out of the sound chip (48 kHz stereo)
+  --video FILE.mp4
+                record what's on the TV (30 frames a second) with the sound, as
+                an MP4 (needs ffmpeg on your PATH)
   --memcard FILE
                 the memory card in slot 1 (a raw 8 MB image; default
                 ~/.gs2/memcards/slot1.ps2): made (blank) if it isn't there,
                 saved back at the end if anything was written to it
   --no-memcard  leave the memory card slots empty
-  --press BUTTONS@WHEN
-                hold buttons on the controller for a tenth of a second, WHEN
-                instructions in (like start@1500M or cross+up@2.5G); names: start select
-                cross circle square triangle up down left right l1 l2 l3 r1 r2 r3
-  --steps N     how many instructions to run (default 50,000,000)
+  --press BUTTONS@WHEN[/FOR]
+                hold buttons on the controller WHEN instructions in (like start@1500M
+                or cross+up@2.5G), for a tenth of a second or FOR seconds (start@9G/2s);
+                names: start select cross circle square triangle up down left right
+                l1 l2 l3 r1 r2 r3
+  --steps N     how many instructions to run (default 50,000,000; 1500M and 2.5G work too)
   --trace       print every EE instruction as it runs (use a small --steps!)
   --trace-iop   print every IOP instruction as it runs";
 
@@ -38,6 +43,7 @@ fn main() {
     let mut fast_boot = false;
     let mut screenshot: Option<String> = None;
     let mut wav: Option<String> = None;
+    let mut video: Option<String> = None;
     let mut memcard = Some(gs2::iop::memcard::default_dir().join("slot1.ps2"));
     let mut presses = vec![];
     let mut steps: u64 = 50_000_000;
@@ -51,12 +57,13 @@ fn main() {
             "--fast-boot" => fast_boot = true,
             "--screenshot" => screenshot = args.next(),
             "--wav" => wav = args.next(),
+            "--video" => video = args.next(),
             "--memcard" => memcard = args.next().map(Into::into),
             "--no-memcard" => memcard = None,
             "--press" => presses.push(press(&args.next().unwrap_or_default())),
             "--steps" => {
-                let n = args.next().unwrap_or_default().replace(['_', ','], "");
-                steps = n.parse().unwrap_or_else(|_| fail("--steps needs a number"));
+                let n = args.next().unwrap_or_default();
+                steps = count(&n).unwrap_or_else(|| fail("--steps needs a number (like 50000000, 1500M or 2.5G)"));
             }
             "--trace" => trace = true,
             "--trace-iop" => trace_iop = true,
@@ -95,7 +102,7 @@ fn main() {
     ps2.presses = presses;
     ps2.trace = trace;
     ps2.trace_iop = trace_iop;
-    ps2.bus.iop_io.spu2.capture = wav.is_some();
+    ps2.bus.iop_io.spu2.capture = wav.is_some() || video.is_some();
     if let Some(f) = &memcard {
         let card = gs2::iop::memcard::Memcard::open(f).unwrap_or_else(|e| fail(&format!("can't open the memory card {}: {e}", f.display())));
         ps2.bus.iop_io.sio2.memcards[0] = Some(card);
@@ -105,7 +112,21 @@ fn main() {
     // run everything but the last 2000 instructions, then watch those closely
     // to see where the BIOS is spending its time
     let watch = steps.min(2000);
-    let mut outcome = ps2.run(steps - watch);
+    let mut recorder = video.as_ref().map(|f| Recorder::start(f).unwrap_or_else(|e| fail(&e)));
+    let mut outcome = match recorder.as_mut() {
+        None => ps2.run(steps - watch),
+        Some(r) => {
+            // a frame every two fields
+            let mut left = steps - watch;
+            loop {
+                let n = left.min(Recorder::PER_FRAME);
+                let o = ps2.run(n);
+                left -= n;
+                r.frame(ps2.bus.gif.gs.picture());
+                if o != Outcome::Finished || left == 0 { break o; }
+            }
+        }
+    };
     let mut recent = BTreeSet::new();
     let mut recent_iop = BTreeSet::new();
     if outcome == Outcome::Finished {
@@ -134,8 +155,14 @@ fn main() {
             Err(e) => println!("[gs2] couldn't save the memory card to {}: {e}", f.display()),
         }
     }
+    let audio = ps2.bus.iop_io.spu2.take_audio();
+    if let (Some(f), Some(r)) = (&video, recorder) {
+        match r.finish(f, &audio) {
+            Ok(frames) => println!("[gs2] saved {frames} frames ({:.1} seconds) with the sound to {f}", frames as f64 / 29.97),
+            Err(e) => println!("[gs2] couldn't save the video {f}: {e}"),
+        }
+    }
     if let Some(f) = &wav {
-        let audio = ps2.bus.iop_io.spu2.take_audio();
         let secs = audio.len() as f64 / 2.0 / gs2::iop::spu2::SAMPLE_RATE as f64;
         match std::fs::write(f, gs2::iop::spu2::wav(&audio)) {
             Ok(()) => println!("[gs2] saved {secs:.2} seconds of sound to {f}"),
@@ -225,12 +252,104 @@ fn press(arg: &str) -> gs2::ps2::Press {
         let Some(b) = gs2::iop::pad::button(n) else { bad() };
         buttons |= b;
     }
-    let when = when.replace(['_', ','], "").to_ascii_uppercase();
-    let (num, scale) = match when.strip_suffix('G') {
-        Some(n) => (n.to_string(), 1e9),
-        None => match when.strip_suffix('M') { Some(n) => (n.to_string(), 1e6), None => (when.clone(), 1.0) },
+    let (when, hold) = match when.split_once('/') { Some((w, h)) => (w, Some(h)), None => (when, None) };
+    let Some(at) = count(when) else { bad() };
+    // a tenth of a second at the EE's 294.912 MHz, or FOR seconds
+    let len = match hold {
+        None => 29_491_200,
+        Some(h) => match h.trim_end_matches('s').parse::<f64>() { Ok(secs) if secs > 0.0 => (secs * 294_912_000.0) as u64, _ => bad() },
     };
-    let Ok(n) = num.parse::<f64>() else { bad() };
-    // a tenth of a second at the EE's 294.912 MHz
-    gs2::ps2::Press { at: (n * scale) as u64, len: 29_491_200, buttons }
+    gs2::ps2::Press { at, len, buttons }
+}
+
+/// A number of instructions: 50000000, 50_000_000, 1500M or 2.5G.
+fn count(s: &str) -> Option<u64> {
+    let s = s.replace(['_', ','], "").to_ascii_uppercase();
+    let (num, scale) = match s.strip_suffix('G') {
+        Some(n) => (n.to_string(), 1e9),
+        None => match s.strip_suffix('M') { Some(n) => (n.to_string(), 1e6), None => (s.clone(), 1.0) },
+    };
+    let n = num.parse::<f64>().ok()?;
+    (n >= 0.0).then_some((n * scale) as u64)
+}
+
+/// --video: frames go straight into an ffmpeg (H.264), and the sound is added at the end.
+struct Recorder {
+    ffmpeg: std::process::Child,
+    pixels: Vec<u8>,
+    frames: u64,
+    silent: String,
+}
+
+impl Recorder {
+    const W: usize = 640;
+    const H: usize = 448;
+    /// two fields at 294.912 MHz: 29.97 frames a second
+    const PER_FRAME: u64 = 9_840_000;
+
+    fn start(out: &str) -> Result<Recorder, String> {
+        let silent = format!("{out}.picture-only.mp4");
+        let ffmpeg = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", Self::W, Self::H),
+                "-r", "30000/1001", "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "26", "-pix_fmt", "yuv420p", &silent])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("--video needs ffmpeg on your PATH ({e})"))?;
+        Ok(Recorder { ffmpeg, pixels: vec![0; Self::W * Self::H * 4], frames: 0, silent })
+    }
+
+    /// One frame: the TV picture scaled to 640x448 (black when the display is off).
+    fn frame(&mut self, picture: Option<(u32, u32, Vec<u32>)>) {
+        use std::io::Write;
+        self.pixels.fill(0);
+        if let Some((w, h, px)) = picture {
+            for y in 0..Self::H {
+                let sy = y * h as usize / Self::H;
+                for x in 0..Self::W {
+                    let v = px[sy * w as usize + x * w as usize / Self::W] | 0xFF00_0000;
+                    self.pixels[(y * Self::W + x) * 4..][..4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        if let Some(pipe) = self.ffmpeg.stdin.as_mut() { let _ = pipe.write_all(&self.pixels); }
+        self.frames += 1;
+    }
+
+    /// Close the picture and put the sound with it.
+    fn finish(mut self, out: &str, audio: &[i16]) -> Result<u64, String> {
+        drop(self.ffmpeg.stdin.take());
+        self.ffmpeg.wait().map_err(|e| e.to_string())?;
+        let wav = format!("{out}.sound.wav");
+        std::fs::write(&wav, gs2::iop::spu2::wav(audio)).map_err(|e| e.to_string())?;
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-i", &self.silent, "-i", &wav, "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", out])
+            .status()
+            .map_err(|e| e.to_string())?
+            .success();
+        let _ = std::fs::remove_file(&wav);
+        let _ = std::fs::remove_file(&self.silent);
+        if ok { Ok(self.frames) } else { Err("ffmpeg couldn't put the picture and sound together".into()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_take_plain_numbers_and_m_and_g() {
+        assert_eq!(count("50_000_000"), Some(50_000_000));
+        assert_eq!(count("1500M"), Some(1_500_000_000));
+        assert_eq!(count("2.5g"), Some(2_500_000_000));
+        assert_eq!(count("lots"), None);
+    }
+
+    #[test]
+    fn a_press_lasts_a_tenth_of_a_second_or_as_long_as_asked() {
+        let p = press("start+cross@9G");
+        assert_eq!((p.at, p.len), (9_000_000_000, 29_491_200));
+        assert_eq!(p.buttons, gs2::iop::pad::START | gs2::iop::pad::CROSS);
+        let p = press("start@25G/2s");
+        assert_eq!((p.at, p.len), (25_000_000_000, 589_824_000));
+    }
 }
