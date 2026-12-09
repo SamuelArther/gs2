@@ -57,8 +57,13 @@ What the BIOS showed:
   DMA request, "same as SPUCNT.Bit5"). Turning voices off it writes 0xFFFF to the first half
   of a voice mask and 0x00FF to the second, so the first holds voices 0-15.
 - CDVD: OSDSYS asks for the mechacon version, ForbidDVD (0x15), an undocumented S command 0x1A,
-  config area 1 and the clock; answering 0s (and an all-zero mechacon version) it carries on to
-  the browser and games boot from disc.
+  config area 1 and the clock; answering 0s (and an all-zero mechacon version) it carries on,
+  and games boot from disc. With a blank NVM it starts with its first-start setup (language,
+  time zone, ...); going through that with the controller, it saves three words in config
+  area 1, and the NVM starts with those, so the PS2 goes straight to its menu (Browser, System
+  Configuration).
+- SIO2 again: the pad driver polls both controller ports in one transfer, and takes "nothing
+  there" as meaning neither has a pad, so RECV1 says "connected" when anything answered.
 
 ### What was never looked at
 

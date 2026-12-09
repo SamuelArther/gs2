@@ -203,6 +203,12 @@ const NVM_WORDS: usize = 512;
 /// separate and survive being written and read back.)
 const CONFIG_AREAS: [(usize, usize); 3] = [(0x100, 4), (0x120, 2), (0x130, 2)];
 
+/// What's in the NVM at power on: the words the BIOS's OSDSYS saved (in config area 1) after its
+/// first-start setup with every choice left as it was (English, the time zone, time and date
+/// formats it offers first). (Seen on the BIOS: with a blank NVM it starts with that setup
+/// every time; with these words it goes straight to its menu, like a PS2 that's been set up.)
+const SET_UP: [(usize, u16); 3] = [(0x128, 0x2130), (0x129, 0x0E81), (0x12F, 0xE000)];
+
 impl Cdvd {
     pub fn new() -> Cdvd {
         Cdvd {
@@ -228,7 +234,11 @@ impl Cdvd {
             // runs are repeatable
             rtc_secs: Cdvd::seconds(2026, 1, 1, 12, 0, 0),
             rtc_clocks: 0,
-            nvm: vec![0; NVM_WORDS],
+            nvm: {
+                let mut nvm = vec![0; NVM_WORDS];
+                for (at, w) in SET_UP { nvm[at] = w; }
+                nvm
+            },
             config: None,
             other: [0; 0x100],
             notes: vec![],
