@@ -6,9 +6,12 @@ use super::{Ee, Stop, sext32};
 use crate::bus::Bus;
 
 pub const INDEX: usize = 0;
+pub const RANDOM: usize = 1;
 pub const ENTRYLO0: usize = 2;
 pub const ENTRYLO1: usize = 3;
+pub const CONTEXT: usize = 4;
 pub const PAGEMASK: usize = 5;
+pub const WIRED: usize = 6;
 pub const BADVADDR: usize = 8;
 pub const COUNT: usize = 9;
 pub const ENTRYHI: usize = 10;
@@ -44,7 +47,7 @@ pub struct TlbEntry {
 
 pub struct Cop0 {
     pub regs: [u32; 32],
-    /// The 48 TLB entries. The BIOS fills these in; GS2 doesn't use them for addresses yet.
+    /// The 48 TLB entries (see `tlb.rs` for how they're used).
     pub tlb: [TlbEntry; 48],
 }
 
@@ -58,7 +61,6 @@ impl Cop0 {
         // at power on: exception handlers in the BIOS, and "handling a reset"
         regs[STATUS] = STATUS_BEV | STATUS_ERL;
         regs[PRID] = R5900_PRID;
-        regs[1] = 47; // Random starts at the top entry
         Cop0 { regs, tlb: [TlbEntry::default(); 48] }
     }
 
@@ -81,9 +83,24 @@ impl Cop0 {
         allowed && (self.regs[CAUSE] & s & 0xFF00) != 0
     }
 
+    /// Random: counts down every cycle from 47 to Wired, then starts again (TLBWR writes the
+    /// entry it points at). GS2 works it out from Count instead of counting it separately.
+    pub fn random(&self) -> u32 {
+        let wired = self.regs[WIRED] & 63;
+        if wired >= 47 { return 47; }
+        47 - self.regs[COUNT] % (48 - wired)
+    }
+
     fn write(&mut self, r: usize, v: u32) {
         match r {
-            PRID => {} // can't be changed
+            PRID | RANDOM => {} // can't be changed
+            WIRED => self.regs[WIRED] = v & 63,
+            INDEX => self.regs[INDEX] = (self.regs[INDEX] & 0x8000_0000) | (v & 63),
+            PAGEMASK => self.regs[PAGEMASK] = v & 0x01FF_E000,
+            ENTRYHI => self.regs[ENTRYHI] = v & 0xFFFF_E0FF,
+            ENTRYLO0 => self.regs[ENTRYLO0] = v & 0x8000_0000 | (v & 0x03FF_FFFF),
+            ENTRYLO1 => self.regs[ENTRYLO1] = v & 0x03FF_FFFF,
+            CONTEXT => self.regs[CONTEXT] = (self.regs[CONTEXT] & 0x007F_FFF0) | (v & 0xFF80_0000),
             // in Cause only the two "software interrupt" bits can be written
             CAUSE => self.regs[CAUSE] = (self.regs[CAUSE] & !0x300) | (v & 0x300),
             // setting Compare also clears the timer interrupt
@@ -112,8 +129,16 @@ impl Ee {
                 }
             }
             // MFC0 / MTC0: copy a COP0 register to/from a normal register
-            0x00 => self.set(rt, sext32(self.cop0.regs[rd])),
-            0x04 => self.cop0.write(rd, self.r(rt) as u32),
+            0x00 => {
+                let v = if rd == RANDOM { self.cop0.random() } else { self.cop0.regs[rd] };
+                self.set(rt, sext32(v));
+            }
+            0x04 => {
+                let asid = self.cop0.regs[ENTRYHI] & 0xFF;
+                self.cop0.write(rd, self.r(rt) as u32);
+                // a new address space: the non-global entries that match change
+                if rd == ENTRYHI && self.cop0.regs[ENTRYHI] & 0xFF != asid { bus.tlb.rebuild(&self.cop0.tlb, self.cop0.regs[ENTRYHI]); }
+            }
             0x10 => match i & 63 {
                 // TLBR: read TLB entry number Index into the EntryHi/Lo registers
                 0x01 => {
@@ -124,11 +149,13 @@ impl Ee {
                     r[ENTRYLO0] = e.entrylo0;
                     r[ENTRYLO1] = e.entrylo1;
                 }
-                // TLBWI: write them into TLB entry number Index
-                0x02 => {
+                // TLBWI / TLBWR: write them into TLB entry number Index / Random
+                0x02 | 0x06 => {
                     let r = &self.cop0.regs;
-                    let e = TlbEntry { pagemask: r[PAGEMASK], entryhi: r[ENTRYHI], entrylo0: r[ENTRYLO0], entrylo1: r[ENTRYLO1] };
-                    self.cop0.tlb[(r[INDEX] & 63) as usize % 48] = e;
+                    let e = TlbEntry { pagemask: r[PAGEMASK], entryhi: r[ENTRYHI] & !(r[PAGEMASK] | 0x1F00), entrylo0: r[ENTRYLO0], entrylo1: r[ENTRYLO1] };
+                    let n = if i & 63 == 0x02 { r[INDEX] & 63 } else { self.cop0.random() };
+                    self.cop0.tlb[n as usize % 48] = e;
+                    bus.tlb.rebuild(&self.cop0.tlb, self.cop0.regs[ENTRYHI]);
                 }
                 // TLBP: find which entry (if any) matches EntryHi
                 0x08 => {

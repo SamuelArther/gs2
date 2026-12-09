@@ -1,7 +1,7 @@
 //! The EE's memory map: where every address the EE CPU uses actually goes.
 //!
-//! The CPU uses "virtual" addresses. Most of the time those are just a window onto the
-//! "physical" addresses below (the BIOS runs in KSEG0/KSEG1, which are fixed windows):
+//! The CPU uses "virtual" addresses, which KSEG0/KSEG1 (fixed windows) or the TLB (see
+//! `ee/tlb.rs`) turn into these "physical" ones:
 //!
 //! | Physical address | What lives there |
 //! | --- | --- |
@@ -15,12 +15,14 @@
 //! | 0x1C00_0000 | The IOP's 2 MB of RAM (the EE can peek at it) |
 //! | 0x1FC0_0000 | BIOS ROM, 4 MB |
 //!
-//! Plus the scratchpad: 16 KB of super fast RAM inside the EE, at virtual 0x7000_0000.
+//! Plus the scratchpad: 16 KB of super fast RAM inside the EE, which only the TLB can reach
+//! (the kernel puts it at virtual 0x7000_0000).
 //!
 //! The IOP (the PS2's second CPU) has its own, different, memory map, further down (`iop_read32`
 //! and friends). Both CPUs share the BIOS ROM, the IOP's RAM and the SIF.
 
 use crate::dmac::Dmac;
+use crate::ee::tlb::Tlb;
 use crate::gif::Gif;
 use crate::io::{Access, Io};
 use crate::iop::io::IopIo;
@@ -59,6 +61,8 @@ pub struct Bus {
     pub vif1: Vif,
     pub gif: Gif,
     pub dmac: Dmac,
+    /// the EE's TLB, as a table of pages (the entries themselves are in COP0)
+    pub tlb: Tlb,
     pub io: Io,
     /// the IOP's 1 KB scratchpad (it's really a piece of its data cache)
     pub iop_scratch: Vec<u8>,
@@ -83,6 +87,7 @@ impl Bus {
             vif1: Vif::new(1),
             gif: Gif::new(),
             dmac: Dmac::new(),
+            tlb: Tlb::new(),
             io: Io::new(),
             iop_scratch: vec![0; IOP_SCRATCH_SIZE],
             iop_io: IopIo::new(),
@@ -90,22 +95,8 @@ impl Bus {
         }
     }
 
-    /// Turn a virtual address into the thing it points at.
-    ///
-    /// The real EE has a TLB (a little table the kernel fills in) for the "mapped" parts of the
-    /// address space. GS2 doesn't have a TLB yet, so for those parts it uses the same layout the
-    /// PS2 kernel sets up: 0x0000_0000 = RAM and registers as-is, 0x2000_0000 and 0x3000_0000 =
-    /// RAM again (the "uncached" windows), 0x7000_0000 = scratchpad.
-    fn target(vaddr: u32) -> Target {
-        let phys = match vaddr {
-            // KSEG0 and KSEG1: fixed windows onto physical memory (cached / uncached)
-            0x8000_0000..=0xBFFF_FFFF => vaddr & 0x1FFF_FFFF,
-            0x7000_0000..=0x7FFF_FFFF => return Target::Scratch((vaddr as usize) & (SCRATCH_SIZE - 1)),
-            0x0000_0000..=0x1FFF_FFFF => vaddr,
-            0x2000_0000..=0x3FFF_FFFF => vaddr & 0x0FFF_FFFF,
-            // KSEG2/KSEG3 and the rest of KUSEG: only reachable through the TLB
-            _ => return Target::Io(vaddr),
-        };
+    /// Turn a physical address into the thing it points at.
+    fn target(phys: u32) -> Target {
         match phys {
             0x0000_0000..=0x01FF_FFFF => Target::Ram(phys as usize),
             0x1100_0000..=0x1100_FFFF => {
@@ -114,19 +105,37 @@ impl Bus {
             }
             0x1C00_0000..=0x1C1F_FFFF => Target::IopRam((phys - 0x1C00_0000) as usize),
             0x1FC0_0000..=0x1FFF_FFFF => Target::Bios((phys - 0x1FC0_0000) as usize),
+            // (the scratchpad's made-up physical address: see `ee/tlb.rs`)
+            0x7000_0000..=0x7000_3FFF => Target::Scratch((phys & 0x3FFF) as usize),
             _ => Target::Io(phys),
         }
     }
 
-    /// Read `N` bytes (1, 2, 4, 8 or 16) at a virtual address, little-endian, as a u128.
+    /// Where a virtual address points, for tools, tests and loaders (the CPU itself uses
+    /// `Ee::translate`, which takes TLB exceptions): KSEG0/KSEG1 as fixed, the rest through
+    /// the TLB as it is now, and if the TLB doesn't map it, the layout the PS2 kernel sets up
+    /// (0x0000_0000 = as-is, 0x2000_0000 and 0x3000_0000 = RAM again, 0x7000_0000 = scratchpad).
+    pub fn debug_phys(&self, vaddr: u32) -> u32 {
+        if vaddr >> 30 == 2 { return vaddr & 0x1FFF_FFFF; }
+        let e = self.tlb.map[(vaddr >> 12) as usize];
+        if e & crate::ee::tlb::VALID != 0 { return (e & !0xFFF) | (vaddr & 0xFFF); }
+        match vaddr {
+            0x0000_0000..=0x1FFF_FFFF => vaddr,
+            0x2000_0000..=0x3FFF_FFFF => vaddr & 0x0FFF_FFFF,
+            0x7000_0000..=0x7FFF_FFFF => crate::ee::tlb::SCRATCH_PHYS | (vaddr & 0x3FFF),
+            _ => vaddr,
+        }
+    }
+
+    /// Read `N` bytes (1, 2, 4, 8 or 16) at a physical address, little-endian, as a u128.
     /// The caller has already checked the address is lined up to `N`.
-    fn read<const N: usize>(&mut self, vaddr: u32) -> u128 {
+    pub fn read_phys<const N: usize>(&mut self, phys: u32) -> u128 {
         let mem = |m: &[u8], at: usize| {
             let mut b = [0u8; 16];
             b[..N].copy_from_slice(&m[at..at + N]);
             u128::from_le_bytes(b)
         };
-        match Bus::target(vaddr) {
+        match Bus::target(phys) {
             Target::Ram(a) => mem(&self.ram, a),
             Target::Scratch(a) => mem(&self.scratch, a),
             Target::Bios(a) => mem(&self.bios, a),
@@ -145,9 +154,14 @@ impl Bus {
         }
     }
 
-    fn write<const N: usize>(&mut self, vaddr: u32, value: u128) {
+    fn read<const N: usize>(&mut self, vaddr: u32) -> u128 { self.read_phys::<N>(self.debug_phys(vaddr)) }
+
+    fn write<const N: usize>(&mut self, vaddr: u32, value: u128) { self.write_phys::<N>(self.debug_phys(vaddr), value) }
+
+    /// Write `N` bytes at a physical address.
+    pub fn write_phys<const N: usize>(&mut self, phys: u32, value: u128) {
         let bytes = value.to_le_bytes();
-        match Bus::target(vaddr) {
+        match Bus::target(phys) {
             Target::Ram(a) => self.ram[a..a + N].copy_from_slice(&bytes[..N]),
             Target::Scratch(a) => self.scratch[a..a + N].copy_from_slice(&bytes[..N]),
             Target::IopRam(a) => self.iop_ram[a..a + N].copy_from_slice(&bytes[..N]),

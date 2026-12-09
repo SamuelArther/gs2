@@ -13,6 +13,7 @@ mod cop0;
 mod cop2;
 mod fpu;
 mod mmi;
+pub mod tlb;
 #[cfg(test)]
 mod tests;
 
@@ -52,11 +53,22 @@ impl fmt::Display for Stop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exception {
     Interrupt = 0,
+    TlbModified = 1,
+    TlbLoad = 2,
+    TlbStore = 3,
     LoadAddress = 4,
     StoreAddress = 5,
     Syscall = 8,
     Break = 9,
     Overflow = 12,
+}
+
+/// What a memory access is for (TLB exceptions differ).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Fetch,
+    Load,
+    Store,
 }
 
 pub struct Ee {
@@ -178,7 +190,8 @@ impl Ee {
             self.exception(Exception::LoadAddress);
             return Ok(());
         }
-        let op = bus.read32(pc);
+        let Some(phys) = self.translate(pc, Use::Fetch, bus) else { return Ok(()) };
+        let op = bus.read_phys::<4>(phys) as u32;
         let (next, delay) = (self.next_pc, self.in_delay);
         self.pc = self.next_pc;
         self.next_pc = self.pc.wrapping_add(4);
@@ -191,8 +204,54 @@ impl Ee {
         result
     }
 
+    /// Turn a virtual address into a physical one, or take a TLB exception (and say None).
+    ///
+    /// KSEG0 and KSEG1 (0x8000_0000 to 0xBFFF_FFFF) are fixed windows onto the first 512 MB.
+    /// While Status.ERL is set (at power on), KUSEG isn't mapped either: it's physical memory
+    /// as-is. Everything else goes through the TLB (`tlb.rs`).
+    #[inline]
+    fn translate(&mut self, vaddr: u32, why: Use, bus: &Bus) -> Option<u32> {
+        if vaddr >> 30 == 2 { return Some(vaddr & 0x1FFF_FFFF); }
+        if vaddr < 0x8000_0000 && self.cop0.regs[cop0::STATUS] & cop0::STATUS_ERL != 0 { return Some(vaddr); }
+        let e = bus.tlb.map[(vaddr >> 12) as usize];
+        if e & tlb::VALID != 0 && (why != Use::Store || e & tlb::DIRTY != 0) {
+            return Some((e & !0xFFF) | (vaddr & 0xFFF));
+        }
+        self.tlb_exception(vaddr, why, e);
+        None
+    }
+
+    fn tlb_exception(&mut self, vaddr: u32, why: Use, e: u32) {
+        let r = &mut self.cop0.regs;
+        r[cop0::BADVADDR] = vaddr;
+        r[cop0::CONTEXT] = (r[cop0::CONTEXT] & 0xFF80_0000) | ((vaddr >> 9) & 0x007F_FFF0);
+        r[cop0::ENTRYHI] = (vaddr & 0xFFFF_E000) | (r[cop0::ENTRYHI] & 0xFF);
+        let refill = e & tlb::MATCHED == 0;
+        let code = if e & tlb::VALID != 0 { Exception::TlbModified } else if why == Use::Store { Exception::TlbStore } else { Exception::TlbLoad };
+        self.exception_at(code, refill);
+    }
+
+    /// Read `N` bytes at a virtual address for the program (None: it took an exception).
+    #[inline]
+    fn load<const N: usize>(&mut self, bus: &mut Bus, vaddr: u32) -> Option<u128> {
+        let p = self.translate(vaddr, Use::Load, bus)?;
+        Some(bus.read_phys::<N>(p))
+    }
+
+    /// Write `N` bytes at a virtual address for the program (false: it took an exception).
+    #[inline]
+    fn store<const N: usize>(&mut self, bus: &mut Bus, vaddr: u32, v: u128) -> bool {
+        match self.translate(vaddr, Use::Store, bus) {
+            Some(p) => { bus.write_phys::<N>(p, v); true }
+            None => false,
+        }
+    }
+
     /// Jump to the exception handler.
-    pub fn exception(&mut self, why: Exception) {
+    pub fn exception(&mut self, why: Exception) { self.exception_at(why, false) }
+
+    /// Jump to the exception handler (`refill`: a TLB miss, which has its own vector).
+    fn exception_at(&mut self, why: Exception, refill: bool) {
         let c = &mut self.cop0;
         let status = c.regs[cop0::STATUS];
         // bits 2-6 of Cause say why; bit 31 says "it happened in a delay slot"
@@ -212,7 +271,8 @@ impl Ee {
         // With BEV set (as it is at power on) the handlers are in the BIOS, otherwise in RAM.
         // The R5900 sends interrupts to their own handler (+0x200), everything else to +0x180.
         let base = if status & cop0::STATUS_BEV != 0 { 0xBFC0_0200 } else { 0x8000_0000 };
-        let offset = if why == Exception::Interrupt { 0x200 } else { 0x180 };
+        // (a TLB miss while already handling an exception goes to the common vector)
+        let offset = if why == Exception::Interrupt { 0x200 } else if refill && status & cop0::STATUS_EXL == 0 { 0 } else { 0x180 };
         self.set_pc(base + offset);
     }
 
@@ -438,76 +498,79 @@ impl Ee {
             return Ok(());
         }
         let b = self.r(rt);
+        // (each access below can take a TLB exception: then nothing more happens)
+        macro_rules! ld { ($n:literal, $a:expr) => { match self.load::<$n>(bus, $a) { Some(v) => v, None => return Ok(()) } } }
+        macro_rules! st { ($n:literal, $a:expr, $v:expr) => { if !self.store::<$n>(bus, $a, $v as u128) { return Ok(()) } } }
         match op {
-            0x20 => { let v = bus.read8(addr) as i8 as i64 as u64; self.set(rt, v) }
-            0x21 => { let v = bus.read16(addr) as i16 as i64 as u64; self.set(rt, v) }
-            0x23 => { let v = sext32(bus.read32(addr)); self.set(rt, v) }
-            0x24 => { let v = bus.read8(addr) as u64; self.set(rt, v) }
-            0x25 => { let v = bus.read16(addr) as u64; self.set(rt, v) }
-            0x27 => { let v = bus.read32(addr) as u64; self.set(rt, v) }
-            0x37 => { let v = bus.read64(addr); self.set(rt, v) }
+            0x20 => { let v = ld!(1, addr) as u8 as i8 as i64 as u64; self.set(rt, v) }
+            0x21 => { let v = ld!(2, addr) as u16 as i16 as i64 as u64; self.set(rt, v) }
+            0x23 => { let v = sext32(ld!(4, addr) as u32); self.set(rt, v) }
+            0x24 => { let v = ld!(1, addr) as u64; self.set(rt, v) }
+            0x25 => { let v = ld!(2, addr) as u64; self.set(rt, v) }
+            0x27 => { let v = ld!(4, addr) as u64; self.set(rt, v) }
+            0x37 => { let v = ld!(8, addr) as u64; self.set(rt, v) }
             // LQ/SQ: all 128 bits, the address's low 4 bits are just ignored
-            0x1E => { let v = bus.read128(addr & !15); self.set128(rt, v) }
-            0x1F => bus.write128(addr & !15, self.gpr[rt]),
-            0x28 => bus.write8(addr, b as u8),
-            0x29 => bus.write16(addr, b as u16),
-            0x2B => bus.write32(addr, b as u32),
-            0x3F => bus.write64(addr, b),
-            0x31 => self.fpr[rt] = bus.read32(addr),
-            0x39 => bus.write32(addr, self.fpr[rt]),
+            0x1E => { let v = ld!(16, addr & !15); self.set128(rt, v) }
+            0x1F => st!(16, addr & !15, self.gpr[rt]),
+            0x28 => st!(1, addr, b as u8),
+            0x29 => st!(2, addr, b as u16),
+            0x2B => st!(4, addr, b as u32),
+            0x3F => st!(8, addr, b),
+            0x31 => self.fpr[rt] = ld!(4, addr) as u32,
+            0x39 => st!(4, addr, self.fpr[rt]),
             // LQC2 / SQC2: 128 bits straight into / out of a VU0 vector register
-            0x36 => { let v = bus.read128(addr & !15); bus.vu0.set_vf128(rt, v) }
-            0x3E => { let v = bus.vu0.vf128(rt); bus.write128(addr & !15, v) }
+            0x36 => { let v = ld!(16, addr & !15); bus.vu0.set_vf128(rt, v) }
+            0x3E => { let v = bus.vu0.vf128(rt); st!(16, addr & !15, v) }
 
             // The "unaligned" loads and stores. A value that isn't lined up is read with two
             // instructions: LWL fetches the left (high) part, LWR the right (low) part.
             // The PS2 is little-endian, so "left" is towards lower addresses here.
             0x22 => {
                 let s = addr & 3;
-                let mem = bus.read32(addr & !3);
+                let mem = ld!(4, addr & !3) as u32;
                 let v = (b as u32 & (0x00FF_FFFF >> (8 * s))) | (mem << (24 - 8 * s));
                 self.set(rt, sext32(v));
             }
             0x26 => {
                 let s = addr & 3;
-                let mem = bus.read32(addr & !3);
+                let mem = ld!(4, addr & !3) as u32;
                 let v = (b as u32 & !(0xFFFF_FFFFu32 >> (8 * s))) | (mem >> (8 * s));
                 // the sign bit only got loaded if the whole word did
                 if s == 0 { self.set(rt, sext32(v)) } else { self.set(rt, (b & !0xFFFF_FFFF) | v as u64) }
             }
             0x1A => {
                 let s = (addr & 7) as u64;
-                let mem = bus.read64(addr & !7);
+                let mem = ld!(8, addr & !7) as u64;
                 self.set(rt, (b & (0x00FF_FFFF_FFFF_FFFF >> (8 * s))) | (mem << (56 - 8 * s)));
             }
             0x1B => {
                 let s = (addr & 7) as u64;
-                let mem = bus.read64(addr & !7);
+                let mem = ld!(8, addr & !7) as u64;
                 self.set(rt, (b & !(u64::MAX >> (8 * s))) | (mem >> (8 * s)));
             }
             0x2A => {
                 let s = addr & 3;
-                let mem = bus.read32(addr & !3);
+                let mem = ld!(4, addr & !3) as u32;
                 let v = (mem & !(0xFFFF_FFFFu32 >> (24 - 8 * s))) | ((b as u32) >> (24 - 8 * s));
-                bus.write32(addr & !3, v);
+                st!(4, addr & !3, v);
             }
             0x2E => {
                 let s = addr & 3;
-                let mem = bus.read32(addr & !3);
+                let mem = ld!(4, addr & !3) as u32;
                 let v = (mem & !(0xFFFF_FFFFu32 << (8 * s))) | ((b as u32) << (8 * s));
-                bus.write32(addr & !3, v);
+                st!(4, addr & !3, v);
             }
             0x2C => {
                 let s = (addr & 7) as u64;
-                let mem = bus.read64(addr & !7);
+                let mem = ld!(8, addr & !7) as u64;
                 let v = (mem & !(u64::MAX >> (56 - 8 * s))) | (b >> (56 - 8 * s));
-                bus.write64(addr & !7, v);
+                st!(8, addr & !7, v);
             }
             0x2D => {
                 let s = (addr & 7) as u64;
-                let mem = bus.read64(addr & !7);
+                let mem = ld!(8, addr & !7) as u64;
                 let v = (mem & !(u64::MAX << (8 * s))) | (b << (8 * s));
-                bus.write64(addr & !7, v);
+                st!(8, addr & !7, v);
             }
             _ => unreachable!(),
         }

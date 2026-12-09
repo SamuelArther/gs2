@@ -749,3 +749,124 @@ fn ctc2_cmsar1_starts_vu1() {
     assert!(!t.bus.vu1.running);
     assert_eq!(t.bus.vu1.vi[5], 5, "VU1 ran IADDI vi5, vi0, 5");
 }
+
+// ---- the TLB -----------------------------------------------------------------------------
+
+/// Put a TLB entry straight in, and clear ERL/BEV so KUSEG goes through the TLB and exceptions
+/// go to RAM.
+fn map(t: &mut T, n: usize, pagemask: u32, entryhi: u32, lo0: u32, lo1: u32) {
+    t.ee.cop0.tlb[n] = TlbEntry { pagemask, entryhi, entrylo0: lo0, entrylo1: lo1 };
+    t.bus.tlb.rebuild(&t.ee.cop0.tlb, t.ee.cop0.regs[ENTRYHI]);
+    t.ee.cop0.regs[STATUS] = 0;
+}
+
+/// EntryLo for physical address `pa`: valid, dirty, global.
+fn lo(pa: u32) -> u32 { (pa >> 12) << 6 | 0b111 }
+
+#[test]
+fn a_tlb_entry_maps_an_even_and_an_odd_page() {
+    // virtual 0x0001_0000 -> physical 0x0020_0000, 0x0001_1000 -> 0x0030_0000
+    let mut t = T::new(&[lui(1, 1), lw(2, 1, 4), lw(3, 1, 0x1008), addiu(4, 0, 9), sw(4, 1, 0x10)]);
+    map(&mut t, 5, 0, 0x0001_0000, lo(0x20_0000), lo(0x30_0000));
+    t.bus.write32(0x8020_0004, 0xAAAA);
+    t.bus.write32(0x8030_0008, 0xBBBB);
+    t.step(5);
+    assert_eq!(t.r(2), 0xAAAA);
+    assert_eq!(t.r(3), 0xBBBB);
+    assert_eq!(t.bus.read32(0x8020_0010), 9);
+}
+
+#[test]
+fn big_pages_map_big_pieces() {
+    // a 1 MB page pair at virtual 0x4000_0000: the odd page starts 1 MB in
+    let mut t = T::new(&[lui(1, 0x4010), lw(2, 1, 0x1234)]);
+    map(&mut t, 0, 0xFF << 13, 0x4000_0000, lo(0x0), lo(0x0100_0000));
+    t.bus.write32(0x8100_1234, 0x5151);
+    t.step(2);
+    assert_eq!(t.r(2), 0x5151);
+}
+
+#[test]
+fn a_tlb_miss_goes_to_the_refill_vector() {
+    let mut t = T::new(&[lui(1, 0x0123), lw(2, 1, 0x4568)]);
+    map(&mut t, 0, 0, 0x0001_0000, lo(0), lo(0));
+    t.ee.cop0.regs[ENTRYHI] = 0x42; // ASID 0x42 stays
+    t.step(2);
+    assert_eq!(t.ee.pc, 0x8000_0000, "TLB refill has its own vector");
+    let r = &t.ee.cop0.regs;
+    assert_eq!(r[CAUSE] & 0x7C, 2 << 2, "TLBL");
+    assert_eq!(r[BADVADDR], 0x0123_4568);
+    assert_eq!(r[EPC], CODE + 4);
+    assert_eq!(r[ENTRYHI], 0x0123_4000 | 0x42, "VPN2 of the address, ASID kept");
+    assert_eq!(r[CONTEXT], (0x0123_4568 >> 13) << 4, "BadVPN2");
+    assert_eq!(t.r(2), 0, "nothing loaded");
+}
+
+#[test]
+fn a_store_miss_is_tlbs_and_a_miss_inside_a_handler_uses_the_common_vector() {
+    let mut t = T::new(&[lui(1, 0x0123), sw(1, 1, 0)]);
+    map(&mut t, 0, 0, 0x0001_0000, lo(0), lo(0));
+    t.ee.cop0.regs[STATUS] = STATUS_EXL;
+    t.step(2);
+    assert_eq!(t.ee.pc, 0x8000_0180);
+    assert_eq!(t.ee.cop0.regs[CAUSE] & 0x7C, 3 << 2, "TLBS");
+}
+
+#[test]
+fn an_invalid_page_and_a_read_only_page() {
+    // even page valid but not dirty; odd page not valid
+    let mut t = T::new(&[lui(1, 1), lw(2, 1, 0), sw(2, 1, 0)]);
+    map(&mut t, 0, 0, 0x0001_0000, lo(0x20_0000) & !0b100, 0b001);
+    t.step(3);
+    assert_eq!(t.ee.pc, 0x8000_0180, "TLB modified goes to the common vector");
+    assert_eq!(t.ee.cop0.regs[CAUSE] & 0x7C, 1 << 2, "Mod");
+    assert_eq!(t.ee.cop0.regs[EPC], CODE + 8);
+    let mut t = T::new(&[lui(1, 1), lw(2, 1, 0x1000)]);
+    map(&mut t, 0, 0, 0x0001_0000, lo(0x20_0000), 0b001);
+    t.step(2);
+    assert_eq!(t.ee.pc, 0x8000_0180, "an invalid entry isn't a refill");
+    assert_eq!(t.ee.cop0.regs[CAUSE] & 0x7C, 2 << 2);
+}
+
+#[test]
+fn the_scratchpad_entry_maps_all_16k() {
+    // the way the BIOS does it: PageMask 0, S bit on EntryLo0
+    let mut t = T::new(&[lui(1, 0x7000), addiu(2, 0, 5), sw(2, 1, 0x3FF0), lw(3, 1, 0x3FF0)]);
+    map(&mut t, 0, 0, 0x7000_0000, 0x8000_0007, 7);
+    t.step(4);
+    assert_eq!(t.r(3), 5);
+    assert_eq!(&t.bus.scratch[0x3FF0..0x3FF4], &5u32.to_le_bytes());
+    assert_eq!(t.bus.read32(0x8000_3FF0), 0, "not RAM");
+}
+
+#[test]
+fn erl_leaves_kuseg_unmapped() {
+    let mut t = T::new(&[lui(1, 0x0002), lw(2, 1, 0x10)]);
+    t.bus.write32(0x8002_0010, 0x77);
+    t.ee.cop0.regs[STATUS] = STATUS_ERL;
+    t.step(2);
+    assert_eq!(t.r(2), 0x77);
+}
+
+#[test]
+fn entries_without_g_belong_to_one_asid() {
+    let mtc0 = |rt: u32, rd: usize| i_op(0x10, 4, rt, 0) | (rd as u32) << 11;
+    // ASID 5's mapping, then switch to ASID 6 and try again
+    let mut t = T::new(&[lui(1, 1), lw(2, 1, 0), addiu(3, 0, 6), mtc0(3, ENTRYHI), lw(4, 1, 0)]);
+    map(&mut t, 0, 0, 0x0001_0005, lo(0x20_0000) & !1, lo(0x20_0000) & !1);
+    t.ee.cop0.regs[ENTRYHI] = 5;
+    t.bus.tlb.rebuild(&t.ee.cop0.tlb, 5);
+    t.bus.write32(0x8020_0000, 0x99);
+    t.step(5);
+    assert_eq!(t.r(2), 0x99);
+    assert_eq!(t.ee.pc, 0x8000_0000, "ASID 6 misses");
+}
+
+#[test]
+fn tlbwr_writes_between_wired_and_47() {
+    let mtc0 = |rt: u32, rd: usize| i_op(0x10, 4, rt, 0) | (rd as u32) << 11;
+    let mut t = T::new(&[addiu(1, 0, 40), mtc0(1, WIRED), lui(2, 0x0005), mtc0(2, ENTRYHI), addiu(3, 0, 7), mtc0(3, ENTRYLO0), 0x4200_0006]);
+    t.step(7);
+    let n = t.ee.cop0.tlb.iter().position(|e| e.entryhi == 0x0005_0000).expect("written somewhere");
+    assert!((40..48).contains(&n), "entry {n}");
+}

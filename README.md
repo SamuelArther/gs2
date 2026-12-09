@@ -119,6 +119,9 @@ The CPU tests hand-assemble a few instructions each and check the answers:
 - EE: delay slots, branch likely, 128-bit LQ/SQ, sign extension, unaligned loads and stores,
   MULT/DIV and their odd cases, the second multiplier (MULT1/DIV1), MMI instructions,
   exceptions, the FPU's non-IEEE rounding.
+- EE TLB: even/odd pages, big pages, refill vs. common vector (and inside a handler), TLBL vs.
+  TLBS, BadVAddr/Context/EntryHi on a miss, invalid and read-only pages, the scratchpad entry,
+  ERL, ASIDs, TLBWR between Wired and 47.
 - IOP: the load delay slot (and what beats it: a write in the slot, a second load), LWL/LWR
   merging with a load still in flight, SWL/SWR, branch delay slots, BLTZAL linking when it
   doesn't branch, divide by zero, exceptions in delay slots, the BIOS exception vector and RFE,
@@ -156,7 +159,7 @@ They skip themselves if there's no BIOS.
 | VIF0, VIF1 | Unpack data into the VUs' memories and start their programs | Every VIFcode; finish at once (no stalls yet), VIF1 can't read back from the GS yet |
 | GIF | The way into the GS (PATH1/2/3) | Path arbitration (a path keeps the GIF until its packet's EOP), MSKPATH3/M3R, XGKICK wrapping; there's no GS to give the packets to yet |
 | EE DMAC | 10 channels | All of them, with timing: a quadword per bus clock, 8-quadword slices for VIF/GIF/IPU, bursts for SIF/scratchpad, source and destination chains, interleave, MFIFO, stall control, D_PCR, BC0F/BC0T. Devices that can't take more make their channel wait. (The IPU and SIF2 aren't there: what's sent to them is dropped) |
-| Memory | 32 MB RAM, 4 MB BIOS, 16 KB scratchpad | Done (no TLB yet: the kernel's usual layout is built in) |
+| Memory, TLB | 32 MB RAM, 4 MB BIOS, 16 KB scratchpad; the EE's 48-entry TLB | Done: every page size, ASIDs, the scratchpad entry, refill/invalid/modified exceptions, TLBWR's Random, ERL |
 | Timers, INTC, RAM setup | The bits of hardware the BIOS sets up first | Working enough for the BIOS (+ VBLANK interrupts) |
 | IOP core | LSI R3000A (MIPS I, the PS1's CPU), 36.864 MHz: one instruction for every 8 of the EE's | Done: every MIPS I instruction, load delays, COP0, exceptions, interrupts |
 | IOP memory | 2 MB RAM, 1 KB scratchpad, the same BIOS ROM | Done |
@@ -182,7 +185,7 @@ is in the order those three need things:
 | --- | --- | --- |
 | ~~1~~ | ~~VU0 macro mode, VU1, VIF, GIF packets~~ | Done: OSDSYS's boot animation runs on them |
 | ~~2~~ | ~~DMAC, properly~~ | Done: every channel, with timing, stalls, MFIFO and the interrupts games wait on |
-| 3 | EE TLB | OSDSYS already uses mapped addresses (0xFFFFxxxx); games set up their own mappings |
+| ~~3~~ | ~~EE TLB~~ | Done: the kernel's mappings (and OSDSYS's 0xFFFFxxxx ones) really go through it |
 | 4 | CDVD drive + disc images | Booting a disc: SYSTEM.CNF, the game's ELF, reading sectors (N/S commands, IRQ 2) |
 | 5 | GS | The first pixels: OSDSYS's animation and menu, then RenderWare's VU1 output |
 | 6 | IOP reboot with the game's modules | The GTAs load their own IOP modules (IOPRP image, sound/streaming drivers) from the disc |
