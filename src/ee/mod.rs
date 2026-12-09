@@ -298,8 +298,11 @@ impl Ee {
     // ---- branches ----------------------------------------------------------------------------
 
     /// A branch: if `taken`, go to (delay slot address + offset * 4) after the delay slot.
+    /// (Worked out from the branch's own address: a branch sitting in another branch's delay
+    /// slot then goes where it says after running the first one's target as its delay slot,
+    /// as a real EE does: ps2autotests cpu/ee/branchdelay.)
     fn branch(&mut self, taken: bool, offset: u32) {
-        if taken { self.next_pc = self.pc.wrapping_add(offset << 2); }
+        if taken { self.next_pc = self.cur_pc.wrapping_add(4).wrapping_add(offset << 2); }
         self.branched = true;
     }
 
@@ -335,10 +338,10 @@ impl Ee {
         match i >> 26 {
             0x00 => return self.special(i, bus),
             0x01 => return self.regimm(i),
-            0x02 => self.jump((self.pc & 0xF000_0000) | ((i & 0x03FF_FFFF) << 2)),
+            0x02 => self.jump((self.cur_pc.wrapping_add(4) & 0xF000_0000) | ((i & 0x03FF_FFFF) << 2)),
             0x03 => {
                 self.set(31, self.link_address());
-                self.jump((self.pc & 0xF000_0000) | ((i & 0x03FF_FFFF) << 2));
+                self.jump((self.cur_pc.wrapping_add(4) & 0xF000_0000) | ((i & 0x03FF_FFFF) << 2));
             }
             0x04 => self.branch(a == b, simm as u32),
             0x05 => self.branch(a != b, simm as u32),
