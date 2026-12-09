@@ -1,5 +1,7 @@
 # GS2
 
+> Part of **[fROM0](https://github.com/SamuelArther/fROM0)**, Samuel's family of from-scratch emulators: every console, built from zero. Website: https://samuelarther.github.io/fROM0/ · Status: **In development** (not playable yet)
+
 **GS2**: a from-scratch PlayStation 2 emulator by Samuel, named after the PS2's Graphics
 Synthesizer. Part of the same family as [Sprite0](https://github.com/SamuelArther/Sprite0) (NES),
 Mode7 (SNES), PSXP (PS1) and NUS0 (N64).
@@ -304,6 +306,16 @@ is in the order those three need things:
 | ~~10~~ | ~~Pads, then memory cards~~ | Done: a DualShock 2 and a memory card |
 | 11 | Cycle timing on both CPUs | The GTAs are sensitive to EE/IOP/VU timing |
 
+## How it's made
+
+**Samuel is the author.** fROM0 and everything in it are his ideas: which consoles to build and in what order, the rules (every accuracy test must pass, a clean-room BIOS, no ROMs in the repo, sharp pixels, own-view netplay), the features, and the design. He reviews the results and catches the bugs.
+
+The code is written with **[Claude Code](https://claude.com/claude-code)** (AI coding agents) working under his rules. A change only lands when the full test suite passes in a clean copy of the code. For the whole mission, see the **[fROM0 README](https://github.com/SamuelArther/fROM0#readme)**.
+
 ## License
 
 Not decided yet.
+
+---
+
+© fROM0, Samuel Arther 2026
