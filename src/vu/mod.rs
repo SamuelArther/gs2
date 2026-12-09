@@ -106,6 +106,8 @@ pub struct Vu {
     pub t_enable: bool,
     /// CMSAR0 (VU0) / CMSAR1 (VU1): where VCALLMSR / a CMSAR1 write starts a program, in pairs
     pub cmsar: u32,
+    /// (VU0) control register 24, "reserved": keeps bits 2-3 and 10-11 of what's written
+    pub ctrl24: u32,
     /// VU1: TOP and ITOP, set by VIF1 (read with XTOP / XITOP)
     pub top: u16,
     pub itop: u16,
@@ -159,6 +161,7 @@ impl Vu {
             d_enable: false,
             t_enable: false,
             cmsar: 0,
+            ctrl24: 0,
             top: 0,
             itop: 0,
             gif_kicks: Vec::new(),
@@ -334,12 +337,14 @@ pub fn from128(v: u128) -> [u32; 4] { std::array::from_fn(|f| (v >> (32 * f)) as
 // | 16 | status flag (only the sticky bits can be written) |
 // | 17 | MAC flag (read only) |
 // | 18 | clip flag |
-// | 20 | R |
+// | 19 | reserved: reads 0x2E30 |
+// | 20 | R (its 23 fraction bits) |
 // | 21 | I |
 // | 22 | Q |
 // | 26 | TPC: where VU0's program is (or stopped) |
 // | 27 | CMSAR0: where VCALLMSR starts VU0 |
-// | 28 | FBRST: reset / force break / debug switches for both VUs |
+// | 24 | reserved: keeps bits 2-3 and 10-11 |
+// | 28 | FBRST: reset / force break / debug switches for both VUs (reads 0) |
 // | 29 | VPU-STAT: whether each VU is running (read only) |
 // | 31 | CMSAR1: writing it starts VU1 at that address |
 
@@ -355,13 +360,15 @@ pub fn ctrl_read(vu0: &Vu, vu1: &Vu, reg: usize) -> u32 {
         16 => vu0.status & 0xFFF,
         17 => vu0.mac & 0xFFFF,
         18 => vu0.clip & 0xFF_FFFF,
-        20 => vu0.r,
+        // (what a real PS2 reads back: ps2autotests cpu/vu0_macro/transfer)
+        19 => 0x2E30,
+        20 => vu0.r & 0x7F_FFFF,
         21 => vu0.i,
         22 => vu0.q,
         26 => vu0.tpc(),
         27 => vu0.cmsar,
-        28 => ((vu0.d_enable as u32) << 2) | ((vu0.t_enable as u32) << 3)
-            | ((vu1.d_enable as u32) << 10) | ((vu1.t_enable as u32) << 11),
+        24 => vu0.ctrl24,
+        28 => 0,
         29 => {
             // VPU-STAT: bit 0 / 8 = VU0 / VU1 running, bit 1 / 9 = stopped on a D bit,
             // bit 2 / 10 = stopped on a T bit, bit 5 / 13 = the divider is busy, bit 14 = VU1's
@@ -386,6 +393,7 @@ pub fn ctrl_write(vu0: &mut Vu, vu1: &mut Vu, reg: usize, v: u32) {
         20 => vu0.r = 0x3F80_0000 | (v & 0x7F_FFFF),
         21 => vu0.i = v,
         22 => vu0.q = v,
+        24 => vu0.ctrl24 = v & 0x0C0C,
         27 => vu0.cmsar = v & 0xFFFF,
         28 => {
             for (vu, bits) in [(&mut *vu0, v & 0xF), (&mut *vu1, (v >> 8) & 0xF)] {

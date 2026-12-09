@@ -850,7 +850,8 @@ fn control_registers_and_fbrst() {
     ctrl_write(&mut vu0, &mut vu1, 16, 0xFFF);
     assert_eq!(ctrl_read(&vu0, &vu1, 16), 0xFC0, "only the sticky status bits can be written");
     ctrl_write(&mut vu0, &mut vu1, 20, 0xFFFF_FFFF);
-    assert_eq!(ctrl_read(&vu0, &vu1, 20), 0x3FFF_FFFF, "R is always 1.something");
+    assert_eq!(vu0.r, 0x3FFF_FFFF, "R is always 1.something");
+    assert_eq!(ctrl_read(&vu0, &vu1, 20), 0x7F_FFFF, "CFC2 reads only its fraction (a real PS2 does)");
     ctrl_write(&mut vu0, &mut vu1, 27, 0x40);
     assert_eq!(ctrl_read(&vu0, &vu1, 27), 0x40);
     // CMSAR1 starts VU1
@@ -866,5 +867,5 @@ fn control_registers_and_fbrst() {
     assert_eq!(vu0.vf[3], [0; 4]);
     assert_eq!(vu0.vi[5], 0);
     assert!(vu1.d_enable && !vu0.d_enable);
-    assert_eq!(ctrl_read(&vu0, &vu1, 28), 0x400);
+    assert_eq!(ctrl_read(&vu0, &vu1, 28), 0, "FBRST reads 0 on a real PS2");
 }

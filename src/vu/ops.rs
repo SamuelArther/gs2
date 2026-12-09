@@ -129,7 +129,9 @@ fn decode_upper(op: u32) -> Option<Upper> {
             0x2D => fmac(Msub, Src::Ft, false),
             0x2E => Some(Upper::Opmsub),
             0x2F => fmac(Mini, Src::Ft, false),
-            _ => None,
+            // undefined in Sony's manual: a real VU runs on past them (ps2autotests
+            // cpu/vu0_macro/transfer starts VU1 on whatever is at 0xFFF8)
+            _ => Some(Upper::Nop),
         };
     }
     let e = ((op >> 4) & 0x7C) | (op & 3);
@@ -150,7 +152,7 @@ fn decode_upper(op: u32) -> Option<Upper> {
         0x2D => fmac(Msub, Src::Ft, true),
         0x2E => Some(Upper::Opmula),
         0x2F => Some(Upper::Nop),
-        _ => None,
+        _ => Some(Upper::Nop), // undefined (see above)
     }
 }
 
