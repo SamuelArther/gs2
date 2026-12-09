@@ -397,6 +397,25 @@ impl Bus {
                     self.iop_io.dma_done(11);
                 }
                 12 => {}
+                // SPU2 core 0 / core 1: CHCR bit 0 = from RAM to the SPU2
+                4 | 7 => {
+                    let core = if ch == 4 { 0 } else { 1 };
+                    let addrs = self.iop_dma_block_addresses(ch);
+                    let end = (self.iop_io.dma.madr[ch] + 4 * addrs.len() as u32) & 0x00FF_FFFF;
+                    if self.iop_io.dma.chcr[ch] & 1 != 0 {
+                        let words = addrs.iter().flat_map(|&a| [
+                            u16::from_le_bytes([self.iop_ram[a], self.iop_ram[a + 1]]),
+                            u16::from_le_bytes([self.iop_ram[a + 2], self.iop_ram[a + 3]]),
+                        ]).collect();
+                        self.iop_io.spu2.dma_write(core, words, end);
+                    } else {
+                        let words = self.iop_io.spu2.dma_read(core, addrs.len() * 2, end);
+                        for (i, &a) in addrs.iter().enumerate() {
+                            self.iop_ram[a..a + 2].copy_from_slice(&words[2 * i].to_le_bytes());
+                            self.iop_ram[a + 2..a + 4].copy_from_slice(&words[2 * i + 1].to_le_bytes());
+                        }
+                    }
+                }
                 6 => {
                     let d = &self.iop_io.dma;
                     let mut addr = d.madr[6];

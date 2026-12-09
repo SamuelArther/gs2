@@ -10,9 +10,9 @@ Mode7 (SNES), PSXP (PS1) and NUS0 (N64).
 > both vector units: VU0 for its maths, VU1 microprograms fed by VIF1, and GS packets streaming
 > through the GIF. With a disc image (`--disc`) and `--fast-boot`, GTA III starts: its program
 > loads from the disc, it restarts the IOP with the disc's own kernel and modules (all read
-> through the emulated CDVD drive) and loads its pad, sound and memory card drivers, then waits
-> for the sound chip (SPU2), which isn't there yet. There's no GS yet, so no picture (and no
-> sound).
+> through the emulated CDVD drive), loads its pad, sound and memory card drivers, starts the
+> sound chip (SPU2), and gets as far as its intro movies, which need the MPEG decoder (IPU).
+> There's no GS yet, so no picture (and no sound out).
 
 ## The goal
 
@@ -122,9 +122,10 @@ just as the menu would after its animation. From there it's all the game and the
    over sectors at the disc's speed through IOP DMA channel 3, ending each read with IRQ 2.
    The disc's own IOP kernel (version 2.1) starts.
 2. It loads SIO2MAN, PADMAN, LIBSD, SDRDRV, MCMAN and MCSERV from `cdrom0:\SYSTEM\`.
-3. The sound driver (SDRDRV) starts up the SPU2 and waits for it to say it's ready, which the
-   stub never does, so the game waits for the sound driver forever (about 355 million
-   instructions in). Next: the SPU2.
+3. The sound library starts up the SPU2 (waiting for STATX to say no DMA is going on) and keys
+   every voice on once.
+4. About 360 million instructions in, the game starts its intro movies: it feeds the IPU (the
+   MPEG-2 decoder) and waits for it, and the IPU isn't there yet. Next: the IPU.
 
 Without fast boot, OSDSYS reads the drive's clock every second but never asks what disc is in
 (it doesn't get that far without a GS and SPU2 yet).
@@ -168,6 +169,11 @@ The CPU tests hand-assemble a few instructions each and check the answers:
   with a new year rolling over, the settings EEPROM's words and config records), reads spinning
   up then taking a sector's time each (ReadDvd's 2064-byte blocks with their header), the sticky
   status, and sectors going into IOP RAM by DMA channel 3 with IRQ 2 at the end.
+- SPU2: STATX at power on and with DMA, the data port and DMA filling sound memory at TSA
+  (24 IOP clocks a word), interrupts by address (including one past the end of a transfer) and
+  clearing them, a voice playing through its ADPCM blocks to an end flag (ENDX, silence) or
+  looping back to its loop start (which the flag sets), the ADSR envelope's rates, AutoDMA
+  filling the half of the input buffer that isn't playing and waiting for a half to play out.
 - ISO 9660 and ELF: finding files in directories, SYSTEM.CNF's BOOT2, an ELF's loadable pieces.
 - EE DMAC: a bus clock per quadword and per tag, every chain tag (CALL/RET nesting, TIE, chains
   started with QWC), slice channels taking turns, a busy VIF filling its FIFO and holding its
@@ -196,11 +202,12 @@ reboots the IOP from the disc and loads its drivers.
 | IOP core | LSI R3000A (MIPS I, the PS1's CPU), 36.864 MHz: one instruction for every 8 of the EE's | Done: every MIPS I instruction, load delays, COP0, exceptions, interrupts |
 | IOP memory | 2 MB RAM, 1 KB scratchpad, the same BIOS ROM | Done |
 | IOP INTC, timers | I_STAT/I_MASK/I_CTRL, 6 timers (3 x 16-bit, 3 x 32-bit) | Done (timer gates not yet) |
-| IOP DMA | 13 channels | Registers and interrupts; SIF0/SIF1/OTC/CDVD really move data, the rest finish at once |
+| IOP DMA | 13 channels | Registers and interrupts; SIF0/SIF1/OTC/CDVD/SPU2 really move data, the rest finish at once |
 | SIF | SBUS registers + SIF0/SIF1 DMA between EE and IOP | Done (SIF2 not yet) |
 | SIO2 | Controllers and memory cards | Nothing plugged in |
 | CDVD | The disc drive and its "mechacon" | N commands with timing (spin-up, seeks, a sector at a time at 4x DVD / 24x CD speed), IRQ 2, IOP DMA channel 3; S commands (clock, settings EEPROM, model, boot certify); ISO disc images. No tray, no audio CDs, no MagicGate |
-| SPU2, USB, DEV9 | Sound, ... | Stubs that look idle |
+| SPU2 | Sound: two cores of 24 voices, 2 MB of sound memory | Registers, sound memory, the data port, DMA (channels 4 and 7) with timing, AutoDMA, interrupts by address (IRQ 9), STATX, voices (key on/off, ADPCM blocks at their pitch, loop flags, ENDX, ADSR, NAX). Not yet: volume slides, mixing, echo, sound out |
+| USB, DEV9 | ... | Stubs that look idle |
 | GS, IPU | Drawing, MPEG decoding | Registers remembered, nothing drawn yet |
 
 What's different about the PS2's IOP compared with a PS1 (all in `src/iop/`): PRId says 0x1F;
@@ -222,7 +229,8 @@ is in the order those three need things:
 | ~~4~~ | ~~CDVD drive + disc images~~ | Done: GTA III fast-boots and loads its IOP modules from the disc |
 | 5 | GS | The first pixels: OSDSYS's animation and menu, then RenderWare's VU1 output |
 | ~~6~~ | ~~IOP reboot with the game's modules~~ | Done: GTA III's IOPRP image and modules |
-| 6b | SPU2 (registers, memory, DMA, IRQ) | GTA III's sound driver waits on it before the game goes on |
+| ~~6b~~ | ~~SPU2 (registers, memory, DMA, IRQ)~~ | Done (the mixing and sound out come with item 8) |
+| 6c | IPU | GTA III's intro movies come first |
 | 7 | SIF RPC under load + CDVD streaming | The GTAs stream the city, cars and radio from the disc all the time |
 | 8 | SPU2 + ADPCM streaming | Radio stations, voices and sound effects |
 | 9 | IPU | The intro movies (MPEG-2) |

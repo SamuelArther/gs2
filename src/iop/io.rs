@@ -8,7 +8,7 @@
 //! | 0x1F80_1480 | Timers 3-5 (32-bit, new on the PS2) | Done (gates not yet) |
 //! | 0x1F80_1500 | DMA channels 7-12 + DPCR2/DICR2/DMACEN/DMACINTEN | Registers (SIF0/SIF1: see `sif.rs`) |
 //! | 0x1F40_2000 | CDVD: the disc drive and its "mechacon" | Done (see `cdvd.rs`) |
-//! | 0x1F90_0000 | SPU2: sound | Stub (always idle) |
+//! | 0x1F90_0000 | SPU2: sound | Registers, memory, DMA, interrupts, voices (see `spu2.rs`) |
 //! | 0x1F80_8200 | SIO2: controllers and memory cards | Nothing plugged in (see `sio2.rs`) |
 //! | 0x1F80_1600 | USB | Stub |
 //! | everything else | memory/bus setup, DEV9, ... | Stub |
@@ -21,6 +21,7 @@
 
 use super::cdvd::Cdvd;
 use super::sio2::Sio2;
+use super::spu2::Spu2;
 use std::collections::HashMap;
 
 /// IOP clocks per TV scanline (NTSC: 36.864 MHz / 15734 Hz).
@@ -38,6 +39,7 @@ const LOG_TOTAL: u32 = 400;
 pub const IRQ_VBLANK_START: u32 = 0;
 pub const IRQ_CDVD: u32 = 2;
 pub const IRQ_DMA: u32 = 3;
+pub const IRQ_SPU2: u32 = 9;
 pub const IRQ_VBLANK_END: u32 = 11;
 pub const IRQ_SIO2: u32 = 17;
 /// Timers 0-5 interrupt on these bits.
@@ -89,6 +91,8 @@ pub struct IopIo {
     pub sio2: Sio2,
     /// the disc drive
     pub cdvd: Cdvd,
+    /// the sound chip
+    pub spu2: Spu2,
     /// an SIO2 transfer just finished: the SIO2out DMA channel can collect the answer
     pub sio2_out_ready: bool,
 
@@ -196,6 +200,7 @@ impl IopIo {
             dma_kicked: 0,
             sio2: Sio2::default(),
             cdvd: Cdvd::new(),
+            spu2: Spu2::new(),
             sio2_out_ready: false,
             line_clock: 0,
             line: 0,
@@ -259,6 +264,16 @@ impl IopIo {
             self.last = Some(Access { write: false, addr, value: v });
             return v;
         }
+        // the SPU2's are 16 bits
+        if (0x1F90_0000..=0x1F90_07FF).contains(&addr) {
+            let v = match size {
+                4 => self.spu2.read16(addr) as u32 | (self.spu2.read16(addr + 2) as u32) << 16,
+                2 => self.spu2.read16(addr) as u32,
+                _ => (self.spu2.read16(addr & !1) >> (8 * (addr & 1))) as u32 & 0xFF,
+            };
+            self.last = Some(Access { write: false, addr, value: v });
+            return v;
+        }
         let word = addr & !3;
         let v = self.read32(word) >> (8 * (addr & 3));
         match size { 1 => v & 0xFF, 2 => v & 0xFFFF, _ => v }
@@ -270,6 +285,17 @@ impl IopIo {
         if (0x1F40_2000..=0x1F40_20FF).contains(&addr) {
             self.last = Some(Access { write: true, addr, value });
             for i in 0..size { self.cdvd.write8(addr + i, (value >> (8 * i)) as u8); }
+            return;
+        }
+        if (0x1F90_0000..=0x1F90_07FF).contains(&addr) {
+            self.last = Some(Access { write: true, addr, value });
+            match size {
+                4 => {
+                    self.spu2.write16(addr, value as u16);
+                    self.spu2.write16(addr + 2, (value >> 16) as u16);
+                }
+                _ => self.spu2.write16(addr & !1, value as u16),
+            }
             return;
         }
         if size == 4 { return self.write32(addr, value); }
@@ -310,13 +336,6 @@ impl IopIo {
             0x1F80_157C => self.dma.dmacinten,
             0x1F80_1100..=0x1F80_112F | 0x1F80_1480..=0x1F80_14AF => self.timer_read(addr),
             a if Sio2::owns(a) => self.sio2.read(a),
-            // SPU2 STATX for core 0 and core 1: bit 7 set = "ready, no DMA going on". There's no
-            // SPU2 yet, so it's always idle (the BIOS's sound driver waits for this bit).
-            0x1F90_0344 | 0x1F90_0744 => {
-                let v = self.stub.get(&addr).copied().unwrap_or(0) | 0x80;
-                self.log("read  SPU2 STATX", addr, Some(v));
-                v
-            }
             _ => {
                 let v = self.stub.get(&addr).copied().unwrap_or(0);
                 self.log("read  stub", addr, Some(v));
@@ -503,6 +522,15 @@ impl IopIo {
 
         self.cdvd.tick(clocks as u64);
         if std::mem::take(&mut self.cdvd.irq) { self.raise(IRQ_CDVD); }
+        self.spu2.tick(clocks);
+        if std::mem::take(&mut self.spu2.irq) { self.raise(IRQ_SPU2); }
+        if !self.spu2.dma_done.is_empty() {
+            for (ch, madr) in std::mem::take(&mut self.spu2.dma_done) {
+                self.dma.madr[ch] = madr;
+                self.dma.bcr[ch] &= 0xFFFF;
+                self.dma_done(ch);
+            }
+        }
 
         let mut ev = VideoEvents::default();
         self.line_clock += clocks;
