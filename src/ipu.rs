@@ -293,6 +293,25 @@ pub struct Ipu {
     /// macroblocks decoded or converted, by command (IDEC, BDEC, CSC, PACK)
     pub macroblocks: [u64; 4],
     pub commands: [u64; 16],
+    /// The blocks of the macroblock being decoded that came out whole on an earlier try (a
+    /// macroblock that runs out of stream is tried again from its start as more arrives).
+    /// Same place in the stream, same DC predictions, same settings: same answer, so it isn't
+    /// worked out again. (A speed trick that changes nothing; forgotten once the macroblock is
+    /// done and whenever a command or IPU_CTRL changes.)
+    memo: [Option<BlockMemo>; 6],
+}
+
+#[derive(Clone, Copy)]
+struct BlockMemo {
+    /// where the block started, the DC predictions then, and how it was decoded
+    pos: usize,
+    dc: [i32; 3],
+    intra: bool,
+    qs: i32,
+    /// where it ended, the DC predictions after it, and its pixels
+    end: usize,
+    dc_after: [i32; 3],
+    pix: [i32; 64],
 }
 
 impl Default for Ipu {
@@ -323,6 +342,7 @@ impl Ipu {
             irq: false,
             macroblocks: [0; 4],
             commands: [0; 16],
+            memo: [None; 6],
         }
     }
 
@@ -353,6 +373,11 @@ impl Ipu {
         let have = self.available().min(n as usize);
         let v = self.peek(have as u32).unwrap_or(0);
         (if have == 0 { 0 } else { v << (n as usize - have) }, have)
+    }
+
+    /// Stop (for more stream) unless `n` more bits are here.
+    fn need(&self, n: usize) -> Res<()> {
+        if self.available() < n { Err(Stop::Data) } else { Ok(()) }
     }
 
     fn skip(&mut self, n: u32) -> Res<()> {
@@ -443,6 +468,7 @@ impl Ipu {
         match addr {
             0x1000_2000 => self.command(v),
             0x1000_2010 => {
+                self.memo = [None; 6];
                 if v & (1 << 30) != 0 { self.reset(); }
                 self.ctrl = (self.ctrl & !CTRL_WRITABLE) | (v & CTRL_WRITABLE);
             }
@@ -456,6 +482,7 @@ impl Ipu {
     }
 
     fn reset(&mut self) {
+        self.memo = [None; 6];
         self.input.clear();
         self.out.clear();
         self.pos = 0;
@@ -466,6 +493,7 @@ impl Ipu {
     }
 
     fn command(&mut self, v: u32) {
+        self.memo = [None; 6];
         let code = v >> 28;
         self.commands[code as usize] += 1;
         if code == 0 {
@@ -511,6 +539,7 @@ impl Ipu {
             let (pos, dc) = (self.pos, self.dc_pred);
             match self.step() {
                 Ok(done) => {
+                    self.memo = [None; 6];
                     self.fb_left = 0;
                     self.commit();
                     if done { self.finish(); }
@@ -522,6 +551,7 @@ impl Ipu {
                     return;
                 }
                 Err(Stop::Error) => {
+                    self.memo = [None; 6];
                     self.pos = pos;
                     self.dc_pred = dc;
                     self.commit();
@@ -557,6 +587,9 @@ impl Ipu {
                 Ok(true)
             }
             5 => {
+                // (not enough stream yet: stop before reading any of it, as reading it all
+                // would, without reading it all again every time a quadword arrives)
+                self.need(fb as usize + 64 * 8)?;
                 self.skip(fb)?;
                 let mut m = [0u8; 64];
                 for &z in ZIGZAG.iter() { m[z] = self.get(8)? as u8; }
@@ -564,6 +597,7 @@ impl Ipu {
                 Ok(true)
             }
             6 => {
+                self.need(16 * 16)?;
                 let mut t = [0u16; 16];
                 for e in t.iter_mut() {
                     let (lo, hi) = (self.get(8)?, self.get(8)?);
@@ -574,6 +608,7 @@ impl Ipu {
             }
             7 => {
                 if self.mbc == 0 { return Ok(true); }
+                self.need(384 * 8)?;
                 let mut raw = [0u8; 384];
                 for b in raw.iter_mut() { *b = self.get(8)? as u8; }
                 let px = self.csc(&raw, v >> 27 & 1 != 0, v >> 26 & 1 != 0, false);
@@ -584,6 +619,7 @@ impl Ipu {
             }
             8 => {
                 if self.mbc == 0 { return Ok(true); }
+                self.need(256 * 4 * 8)?;
                 let mut rgba = [[0u32; 4]; 256];
                 for p in rgba.iter_mut() {
                     let (r, g, b, a) = (self.get(8)?, self.get(8)?, self.get(8)?, self.get(8)?);
@@ -714,8 +750,19 @@ impl Ipu {
         for b in 0..6 {
             if cbp & (32 >> b) == 0 { continue; }
             let cc = if b < 4 { 0 } else { b - 3 };
-            let pix = idct(&self.block(intra, cc, qs)?);
-            let pix = pix.map(|p| if intra { p.clamp(0, 255) } else { p });
+            let pix = match self.memo[b] {
+                Some(m) if m.pos == self.pos && m.dc == self.dc_pred && m.intra == intra && m.qs == qs => {
+                    (self.pos, self.dc_pred) = (m.end, m.dc_after);
+                    m.pix
+                }
+                _ => {
+                    let (pos, dc) = (self.pos, self.dc_pred);
+                    let pix = idct(&self.block(intra, cc, qs)?);
+                    let pix = pix.map(|p| if intra { p.clamp(0, 255) } else { p });
+                    self.memo[b] = Some(BlockMemo { pos, dc, intra, qs, end: self.pos, dc_after: self.dc_pred, pix });
+                    pix
+                }
+            };
             for y in 0..8 {
                 for x in 0..8 {
                     let at = if b < 4 {
