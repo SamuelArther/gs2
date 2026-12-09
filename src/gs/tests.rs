@@ -229,6 +229,26 @@ fn the_picture_comes_from_the_display_circuit() {
 }
 
 
+/// REGION_CLAMP with its minimum above its maximum draws (GS2's choice: the maximum wins)
+/// instead of stopping the GS.
+#[test]
+fn region_clamp_with_min_above_max_uses_the_max() {
+    let mut g = gs();
+    // a 16x16 PSMCT32 texture at block 0x200, each texel saying where it is
+    for y in 0..16 { for x in 0..16 { mem::write(&mut g.raster().vram, PSMCT32, 0x200, 1, x, y, 0xFF00_0000 | y << 8 | x); } }
+    // TEX0: TBP 0x200, TBW 1, PSMCT32, 16x16, TCC, decal
+    g.write(0x06, 0x200 | 1 << 14 | 4 << 26 | 4 << 30 | 1 << 34 | 1 << 35);
+    // CLAMP: REGION_CLAMP both ways, MINU 10 > MAXU 3, MINV 12 > MAXV 5
+    g.write(0x08, 2 | 2 << 2 | 10 << 4 | 3 << 14 | 12 << 24 | 5 << 34);
+    g.write(0x00, 6 | 1 << 4 | 1 << 8); // sprite, textured, UV
+    g.write(0x03, 0);
+    g.write(0x05, xyz(0, 0, 0));
+    g.write(0x03, (16 * 16) | (16 * 16) << 16);
+    g.write(0x05, xyz(16, 16, 0));
+    assert_eq!(px(&g, 0, 0), 0xFF00_0503);
+    assert_eq!(px(&g, 15, 15), 0xFF00_0503);
+}
+
 /// Image data goes where BITBLTBUF, TRXPOS and TRXREG say when it arrives, even if they
 /// change part way through a transfer.
 #[test]

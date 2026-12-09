@@ -309,7 +309,9 @@ fn texel(gs: &Raster, tex: &Tex, u: i32, v: i32) -> [u32; 4] {
     let wrap = |c: i32, size: i32, mode: u32, min: i32, max: i32| match mode {
         0 => c & (size - 1),
         1 => c.clamp(0, size - 1),
-        2 => c.clamp(min, max),
+        // REGION_CLAMP. The manual doesn't say what happens with MIN above MAX; GS2's choice:
+        // the coordinate is held to MIN first and then to MAX, so MAX wins
+        2 => c.max(min).min(max),
         _ => (c & min) | max,
     };
     let u = wrap(u, tex.tw, tex.wms, tex.minu, tex.maxu) as u32;
