@@ -15,6 +15,7 @@
 //! | 0x0F | disc type (0 none, 0x12 PS2 CD, 0x14 PS2 DVD, ...) | |
 //! | 0x20-0x24, 0x28-0x2C, 0x30-0x34 | the disc's key, in three blocks of 5 bytes | |
 //! | 0x38 | which key blocks are there (bit n = block n) | |
+//! | 0x3A | | DEC: unscramble the sectors read (bit 0 XOR with key byte 4, bit 1 rotate right by bits 4-6) |
 //! | 0x16 | the last S command | start an S command |
 //! | 0x17 | S command status (bit 6 = no result bytes left, bit 7 busy) | an S command parameter byte |
 //! | 0x18 | the next result byte | |
@@ -27,7 +28,9 @@
 //!
 //! The disc's key: before the BIOS's menu program (OSDSYS) starts a game it has the drive read
 //! the disc's key (N command 0x0C), and it only starts the program SYSTEM.CNF names if the
-//! name matches the one the key gives (see `disc_key`).
+//! name matches the one the key gives (see `disc_key`). The "PlayStation 2" logo program
+//! (PS2LOGO) then reads the logo, which is stored scrambled in the disc's first 12 sectors, with
+//! register 0x3A set to have the drive unscramble it (see `unscramble`).
 //!
 //! Sources: ps2tek's CDVD chapter (registers, N commands, the read/seek timing formula, the S
 //! commands it lists), ps2sdk's public headers (the drive state values, disc types, interrupt
@@ -185,6 +188,8 @@ pub struct Cdvd {
     /// which of its blocks have been read (none until N command 0x0C)
     key: [u8; 15],
     key_state: u8,
+    /// register 0x3A (see `unscramble`)
+    dec: u8,
 
     /// other registers: written values read back
     other: [u8; 0x100],
@@ -260,6 +265,7 @@ impl Cdvd {
             config: None,
             key: [0; 15],
             key_state: 0,
+            dec: 0,
             other: [0; 0x100],
             notes: vec![],
         }
@@ -321,6 +327,7 @@ impl Cdvd {
             0x28..=0x2C => self.key[(addr & 0xFF) as usize - 0x28 + 5],
             0x30..=0x34 => self.key[(addr & 0xFF) as usize - 0x30 + 10],
             0x38 => self.key_state,
+            0x3A => self.dec,
             0x16 => self.scmd,
             // bit 6: no result bytes waiting; never busy (S commands answer at once)
             0x17 => if self.sresult.is_empty() { 0x40 } else { 0x00 },
@@ -341,6 +348,7 @@ impl Cdvd {
                 self.istat &= !v;
             }
             0x16 => self.s_command(v),
+            0x3A => self.dec = v,
             0x17 => if self.sparams.len() < 16 { self.sparams.push(v) },
             r => {
                 self.note(format!("wrote register {r:#04x} = {v:#04x}"));
@@ -543,6 +551,22 @@ impl Cdvd {
         }
     }
 
+    /// Register 0x3A's unscrambling of a sector on its way to DMA. Watched on the BIOS: PS2LOGO
+    /// sets 0x3A to 0x53, reads sectors 0-11 (the logo), then sets it back to 0. The disc's
+    /// copy of the logo is mostly 0xF5 bytes (its black background) and 0x0A (its white
+    /// letters); 0xF5 is exactly key byte 4 (which `disc_key` gives for GTA III's name, set by
+    /// what OSDSYS checks, nothing else), and after XOR with it and a rotate right by 5 (bits
+    /// 4-6 of 0x53) the logo's edges become smooth ramps of grey (the first non-black bytes,
+    /// B6 11 90 50 B3 93 F2 D2 ..., turn into 1A 27 2B 2D 32 33 38 39 ...), which no other
+    /// rotation gives. (GS2's choice, from that one value: bit 0 turns the XOR on, bit 1 the
+    /// rotation by bits 4-6, the XOR first; ps2sdk's dev5_mmio_hwport.h names 0x3A "DEC" and
+    /// says key byte 4 is "used as the XOR key when enabled in CDVDreg_DEC".)
+    fn unscramble(&self, block: &mut [u8]) {
+        if self.dec & 3 == 0 { return; }
+        let (key, rot) = (if self.dec & 1 != 0 { self.key[4] } else { 0 }, if self.dec & 2 != 0 { (self.dec >> 4 & 7) as u32 } else { 0 });
+        for b in block.iter_mut() { *b = (*b ^ key).rotate_right(rot); }
+    }
+
     /// Let `clocks` IOP clocks pass.
     pub fn tick(&mut self, clocks: u64) {
         self.clock += clocks;
@@ -567,7 +591,8 @@ impl Cdvd {
                     self.pending = Some((at + t, Pending::Sector));
                 }
                 Pending::Sector => {
-                    let block = self.read_block();
+                    let mut block = self.read_block();
+                    self.unscramble(&mut block);
                     debug_assert_eq!(block.len(), self.reading.as_ref().unwrap().block);
                     self.buffer.extend(block);
                     self.sectors_read += 1;
@@ -795,6 +820,30 @@ mod tests {
         let regs = [0x20, 0x21, 0x22, 0x23, 0x24, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x30, 0x31, 0x32, 0x33, 0x34];
         let got: Vec<u8> = regs.iter().map(|&r| c.read8(BASE + r)).collect();
         assert_eq!(got, c.key);
+    }
+
+    #[test]
+    fn dec_unscrambles_the_logo_sectors() {
+        let mut c = Cdvd::new();
+        c.insert(image(20));
+        c.key = disc_key("cdrom0:\\SLUS_200.62;1").unwrap();
+        assert_eq!(c.key[4], 0xF5, "GTA III's key byte 4 is the logo's background byte");
+        // bytes from GTA III's logo (sector 0, from byte 1071), as PS2LOGO gets them with 0x53
+        let mut b = vec![0xF5, 0x0A, 0xB6, 0x11, 0x90, 0x50, 0xB3, 0x93, 0xF2, 0xD2];
+        c.write8(BASE + 0x3A, 0x53);
+        assert_eq!(c.read8(BASE + 0x3A), 0x53);
+        c.unscramble(&mut b);
+        assert_eq!(b, [0x00, 0xFF, 0x1A, 0x27, 0x2B, 0x2D, 0x32, 0x33, 0x38, 0x39]);
+        // and with 0x3A at 0 a read hands over the sectors as they are
+        c.write8(BASE + 0x3A, 0);
+        ncmd(&mut c, 0x06, &[4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        wait(&mut c);
+        assert_eq!((c.buffer[0], c.buffer[1]), (4, 0xAB));
+        c.buffer.clear();
+        c.write8(BASE + 0x3A, 0x53);
+        ncmd(&mut c, 0x06, &[4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        wait(&mut c);
+        assert_eq!((c.buffer[0], c.buffer[1]), ((4u8 ^ 0xF5).rotate_right(5), (0xABu8 ^ 0xF5).rotate_right(5)));
     }
 
     #[test]

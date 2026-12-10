@@ -103,5 +103,14 @@ register names only.
   key from the BOOT2 name (all other bits 0), and register 0x38 says 0b111 after N command 0x0C.
   With that, OSDSYS starts rom0:PS2LOGO, which starts cdrom0:\SLUS_200.62;1, and the game loads
   its modules from the disc and plays its intro movie.
+- **The logo's unscrambling (register 0x3A).** PS2LOGO's "PlayStation 2" logo came out as dark
+  letters on a light box. Watched: PS2LOGO writes 0x53 to register 0x3A, reads sectors 0-11 (the
+  logo), and writes 0 there again. GTA III's copy of those sectors is mostly 0xF5 and 0x0A bytes,
+  and 0xF5 is exactly the key's byte 4 (which comes only from what OSDSYS checks, above). XOR
+  with it, then a rotate right by 5 (bits 4-6 of 0x53), turns the logo's edges into smooth grey
+  ramps (checked over all 8 rotations: the one with the least change from byte to byte), and the
+  logo comes out white on black. ps2sdk's header names 0x3A `CDVDreg_DEC` and says key byte 4 is
+  "used as the XOR key when enabled in CDVDreg_DEC". Which bit turns on what is GS2's choice
+  (bit 0 the XOR, bit 1 the rotation), since only 0x53 has been seen.
 - Still not done: the memory card's MagicGate answers (unchanged), and `rom1:DVDID` (no DVD
   player ROM in GS2; the BIOS opens it, gets -6 and carries on either way).

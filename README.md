@@ -196,7 +196,8 @@ Without fast boot it goes the way a PS2 does with the disc in at power on: the S
 Entertainment animation, then OSDSYS sees a PS2 DVD (it reads the drive's disc type register
 straight from the EE), prints `ExecutePs2GameDisk`, has the drive read the disc's key and
 reads SYSTEM.CNF, checks the program name the key gives matches `BOOT2` (see CLEANROOM.md and
-`disc_key` in `src/iop/cdvd.rs`), starts `rom0:PS2LOGO` (the "PlayStation 2" logo), which
+`disc_key` in `src/iop/cdvd.rs`), starts `rom0:PS2LOGO` (the "PlayStation 2" logo, which it reads off the disc with the drive
+unscrambling it), which
 starts the game. Its first module comes off the disc about 3.5 billion instructions in, and
 from there it's the same as with fast boot.
 
