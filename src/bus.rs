@@ -13,6 +13,7 @@
 //! | 0x1100_C000 | VU1 data memory (16 KB) |
 //! | 0x1200_0000 | GS privileged registers (see `gs/mod.rs`) |
 //! | 0x1C00_0000 | The IOP's 2 MB of RAM (the EE can peek at it) |
+//! | 0x1F40_2000 | The CDVD drive's registers, the same ones the IOP sees (see `iop/cdvd.rs`) |
 //! | 0x1FC0_0000 | BIOS ROM, 4 MB |
 //!
 //! Plus the scratchpad: 16 KB of super fast RAM inside the EE, which only the TLB can reach
@@ -45,6 +46,8 @@ enum Target {
     IopRam(usize),
     /// which VU memory (0 = VU0 code, 1 = VU0 data, 2 = VU1 code, 3 = VU1 data) and where in it
     VuMem(usize, usize),
+    /// The CDVD drive's byte registers (the IOP's, see `iop/cdvd.rs`), at this physical address
+    Cdvd(u32),
     /// Hardware registers, or a hole nothing is wired to: `io.rs` deals with both.
     Io(u32),
 }
@@ -112,6 +115,12 @@ impl Bus {
                 Target::VuMem(at >> 14, at & 0x3FFF)
             }
             0x1C00_0000..=0x1C1F_FFFF => Target::IopRam((phys - 0x1C00_0000) as usize),
+            // The EE sees the CDVD drive's registers at the same address the IOP does: the
+            // BIOS's EE kernel reads N command status (0x1F40_2005, its bit 4) while it starts
+            // up, and OSDSYS reads the disc type (0x1F40_200F) straight from here to decide
+            // whether there's a disc to start (seen on the BIOS; a 0 there means "no disc",
+            // and the menu comes up instead of the game)
+            0x1F40_2000..=0x1F40_20FF => Target::Cdvd(phys),
             0x1FC0_0000..=0x1FFF_FFFF => Target::Bios((phys - 0x1FC0_0000) as usize),
             // (the scratchpad's made-up physical address: see `ee/tlb.rs`)
             0x7000_0000..=0x7000_3FFF => Target::Scratch((phys & 0x3FFF) as usize),
@@ -149,6 +158,11 @@ impl Bus {
             Target::Bios(a) => mem(&self.bios, a),
             Target::IopRam(a) => mem(&self.iop_ram, a),
             Target::VuMem(m, a) => { let v = self.vu_mem(m); mem(v, a & (v.len() - 1)) }
+            Target::Cdvd(p) => {
+                let v = (0..N).fold(0u128, |v, i| v | (self.iop_io.cdvd.read8(p + i as u32) as u128) << (8 * i));
+                self.io.last = Some(Access { write: false, addr: p, value: v as u32 });
+                v
+            }
             Target::Io(p) => {
                 if !Bus::quiet_read(p) { self.touched = true; }
                 // registers are 32 bits wide: wider reads are several 32-bit reads in a row,
@@ -180,6 +194,10 @@ impl Bus {
                 v[a..a + N].copy_from_slice(&bytes[..N]);
             }
             Target::Bios(a) => self.io.note_rom_write(0x1FC0_0000 + a as u32, value as u32),
+            Target::Cdvd(p) => {
+                self.io.last = Some(Access { write: true, addr: p, value: value as u32 });
+                for (i, &b) in bytes[..N].iter().enumerate() { self.iop_io.cdvd.write8(p + i as u32, b); }
+            }
             Target::Io(p) => {
                 self.touched = true;
                 if N >= 4 {
