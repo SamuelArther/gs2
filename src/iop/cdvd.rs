@@ -13,6 +13,8 @@
 //! | 0x0A | drive status (stop 0x00, spinning 0x02, reading 0x06, paused 0x0A, seeking 0x12) | |
 //! | 0x0B | the same, "sticky": every state since S command 0x05 ORed together | |
 //! | 0x0F | disc type (0 none, 0x12 PS2 CD, 0x14 PS2 DVD, ...) | |
+//! | 0x20-0x24, 0x28-0x2C, 0x30-0x34 | the disc's key, in three blocks of 5 bytes | |
+//! | 0x38 | which key blocks are there (bit n = block n) | |
 //! | 0x16 | the last S command | start an S command |
 //! | 0x17 | S command status (bit 6 = no result bytes left, bit 7 busy) | an S command parameter byte |
 //! | 0x18 | the next result byte | |
@@ -20,6 +22,12 @@
 //! N commands ("normal": seek, read, ...) take time and interrupt (IOP IRQ 2) when they're done;
 //! a read hands its sectors over one at a time to IOP DMA channel 3 (see `Bus::cdvd_dma`).
 //! S commands ("system": the clock, the settings config areas, versions, ...) answer straight away.
+//!
+//! The EE can reach these registers too, at the same address (see `bus.rs`).
+//!
+//! The disc's key: before the BIOS's menu program (OSDSYS) starts a game it has the drive read
+//! the disc's key (N command 0x0C), and it only starts the program SYSTEM.CNF names if the
+//! name matches the one the key gives (see `disc_key`).
 //!
 //! Sources: ps2tek's CDVD chapter (registers, N commands, the read/seek timing formula, the S
 //! commands it lists), ps2sdk's public headers (the drive state values, disc types, interrupt
@@ -55,6 +63,11 @@ const TYPE_PS2_DVD: u8 = 0x14;
 /// I_STAT bits.
 const INT_DATA_READY: u8 = 1 << 0;
 const INT_COMPLETE: u8 = 1 << 1;
+
+/// Register 0x38 once the key has been read: all three key blocks there (bit n = block n;
+/// seen on the BIOS: its CDVDMAN reads 0x38 and then the blocks whose bits are set, bit 0 =
+/// 0x20-0x24, bit 1 = 0x28-0x2C, bit 2 = 0x30-0x34).
+const KEY_ALL_BLOCKS: u8 = 0b111;
 
 /// The biggest a CD can be (80 minutes of 75 sectors a second); anything bigger is a DVD.
 const CD_MAX_SECTORS: u64 = 80 * 60 * 75;
@@ -168,6 +181,11 @@ pub struct Cdvd {
     /// an open config area (S command 0x40): (writing, area, blocks left, next block)
     config: Option<(bool, u8, u8, usize)>,
 
+    /// the disc's key (0x20-0x24, 0x28-0x2C, 0x30-0x34, see `disc_key`), and register 0x38:
+    /// which of its blocks have been read (none until N command 0x0C)
+    key: [u8; 15],
+    key_state: u8,
+
     /// other registers: written values read back
     other: [u8; 0x100],
     /// things GS2 doesn't know that the software did (the first few of each kind)
@@ -240,13 +258,19 @@ impl Cdvd {
                 nvm
             },
             config: None,
+            key: [0; 15],
+            key_state: 0,
             other: [0; 0x100],
             notes: vec![],
         }
     }
 
     /// Put a disc in the drive (the tray is always closed).
-    pub fn insert(&mut self, disc: Disc) { self.disc = Some(disc); }
+    pub fn insert(&mut self, mut disc: Disc) {
+        self.key = crate::iso::boot_path(&mut disc).as_deref().and_then(disc_key).unwrap_or([0; 15]);
+        self.key_state = 0;
+        self.disc = Some(disc);
+    }
 
     fn note(&mut self, what: String) {
         if self.notes.len() < 64 && !self.notes.contains(&what) { self.notes.push(what); }
@@ -293,6 +317,10 @@ impl Cdvd {
             0x0A => self.status,
             0x0B => self.sticky,
             0x0F => self.disc_type(),
+            0x20..=0x24 => self.key[(addr & 0xFF) as usize - 0x20],
+            0x28..=0x2C => self.key[(addr & 0xFF) as usize - 0x28 + 5],
+            0x30..=0x34 => self.key[(addr & 0xFF) as usize - 0x30 + 10],
+            0x38 => self.key_state,
             0x16 => self.scmd,
             // bit 6: no result bytes waiting; never busy (S commands answer at once)
             0x17 => if self.sresult.is_empty() { 0x40 } else { 0x00 },
@@ -446,6 +474,15 @@ impl Cdvd {
                 let per_sector = self.sector_time(block);
                 self.reading = Some(Reading { lsn, left: count, block, kind, per_sector });
                 self.pending = Some((self.clock + t, Pending::ReadSeekDone));
+            }
+            // Read the disc's key. Not in ps2tek; OSDSYS sends it (with the 7 parameter bytes
+            // 00 00 00 4B 00 00 00) before it opens SYSTEM.CNF to start a game, then reads
+            // register 0x38 and the key blocks it says are there. (GS2's choice: the key is
+            // there once the command is done, for any disc whose SYSTEM.CNF names a program;
+            // it takes as long as a NOP)
+            0x0C => {
+                if !no_disc && self.key != [0; 15] { self.key_state = KEY_ALL_BLOCKS; }
+                self.finish_in(quick, INT_COMPLETE, self.status);
             }
             // GetToc: one 2064-byte block
             0x09 => {
@@ -643,6 +680,40 @@ impl Cdvd {
     }
 }
 
+/// The key that names the program `boot` (SYSTEM.CNF's BOOT2, like "cdrom0:\SLUS_200.62;1").
+///
+/// A real disc's key comes from the disc itself, worked out by the drive, and nothing GS2 has
+/// says how. What matters is what the BIOS does with it, and that was watched happening: OSDSYS
+/// (SCPH-30001) gets the 15 key bytes k0-k14 (registers 0x20-0x24, 0x28-0x2C, 0x30-0x34, in that
+/// order) and makes a name of 11 characters from them, "XXXX_NNN.NN":
+///
+/// - the four letters are 7 bits each, packed from k0 bit 7 up to k4 bit 2: letter 3 = k0 bit 7
+///   + k1 bits 0-5, letter 2 = k1 bits 6-7 + k2 bits 0-4, letter 1 = k2 bits 5-7 + k3 bits
+///   0-3, letter 0 = k3 bits 4-7 + k4 bits 0-2
+/// - the five digits are the decimal digits of a 17-bit number: bits 0-4 from k4 bits 3-7,
+///   bits 5-9 from k14 bits 3-7, bits 10-16 from k0 bits 0-6
+///
+/// and it starts the game only if that matches the name in BOOT2 after "cdrom0:\" (otherwise
+/// it prints " !!! !!! !!! !!!" and starts itself again, which lands in its menu). This builds
+/// the key the other way round, with every other bit 0. `None` if the name isn't of that form.
+pub fn disc_key(boot: &str) -> Option<[u8; 15]> {
+    let name = boot.rsplit(['\\', ':']).next()?.as_bytes();
+    if name.len() < 11 || name[4] != b'_' || name[8] != b'.' { return None; }
+    let letters = &name[..4];
+    let digits = [name[5], name[6], name[7], name[9], name[10]];
+    if !letters.iter().all(|&c| c < 0x80 && c != 0) || !digits.iter().all(u8::is_ascii_digit) { return None; }
+    let n = digits.iter().fold(0u32, |n, &d| n * 10 + (d - b'0') as u32);
+    let c = |i: usize| letters[i] as u32;
+    let mut k = [0u8; 15];
+    k[0] = ((c(3) & 1) << 7 | (n >> 10 & 0x7F)) as u8;
+    k[1] = (c(3) >> 1 | (c(2) & 3) << 6) as u8;
+    k[2] = (c(2) >> 2 | (c(1) & 7) << 5) as u8;
+    k[3] = (c(1) >> 3 | (c(0) & 0xF) << 4) as u8;
+    k[4] = (c(0) >> 4 | (n & 0x1F) << 3) as u8;
+    k[14] = ((n >> 5 & 0x1F) << 3) as u8;
+    Some(k)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +756,45 @@ mod tests {
         }
         c.irq = false;
         t
+    }
+
+    /// What OSDSYS does with the key (watched on the BIOS, see `disc_key`), to check against.
+    fn name_from_key(k: &[u8; 15]) -> String {
+        let n = (k[4] as u32 >> 3) | (k[14] as u32 >> 3) << 5 | (k[0] as u32 & 0x7F) << 10;
+        let letters = [
+            k[3] >> 4 | (k[4] & 7) << 4,
+            k[2] >> 5 | (k[3] & 0xF) << 3,
+            k[1] >> 6 | (k[2] & 0x1F) << 2,
+            k[0] >> 7 | (k[1] & 0x3F) << 1,
+        ];
+        let d: Vec<char> = (0..5).rev().map(|i| char::from(b'0' + (n / 10u32.pow(i) % 10) as u8)).collect();
+        format!("{}_{}{}{}.{}{}", String::from_utf8_lossy(&letters), d[0], d[1], d[2], d[3], d[4])
+    }
+
+    #[test]
+    fn the_key_names_the_boot_program() {
+        // the bytes OSDSYS turned into "T\"\r\x04_668.88" in an experiment
+        let k = [0x41, 0x42, 0x43, 0x44, 0x45, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x51, 0x52, 0x53, 0x54, 0x55];
+        assert_eq!(name_from_key(&k), "T\"\r\u{4}_668.88");
+        for name in ["SLUS_200.62", "SCES_500.51", "SLPM_999.99", "ABCD_000.00"] {
+            let k = disc_key(&format!("cdrom0:\\{name};1")).unwrap();
+            assert_eq!(name_from_key(&k), name);
+        }
+        assert_eq!(disc_key("cdrom0:\\GAME.ELF;1"), None);
+    }
+
+    #[test]
+    fn the_key_is_there_after_n_command_0c() {
+        let mut c = Cdvd::new();
+        c.insert(image(20));
+        c.key = disc_key("cdrom0:\\SLUS_200.62;1").unwrap();
+        assert_eq!(c.read8(BASE + 0x38), 0, "not read yet");
+        ncmd(&mut c, 0x0C, &[0, 0, 0, 0x4B, 0, 0, 0]);
+        wait(&mut c);
+        assert_eq!(c.read8(BASE + 0x38), 0b111);
+        let regs = [0x20, 0x21, 0x22, 0x23, 0x24, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x30, 0x31, 0x32, 0x33, 0x34];
+        let got: Vec<u8> = regs.iter().map(|&r| c.read8(BASE + r)).collect();
+        assert_eq!(got, c.key);
     }
 
     #[test]

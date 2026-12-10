@@ -11,7 +11,7 @@ Mode7 (SNES), PSXP (PS1) and NUS0 (N64).
 > loads its fonts, sounds, textures and icons through the IOP, then plays its boot animation with
 > both vector units: VU0 for its maths, VU1 microprograms fed by VIF1, and GS packets streaming
 > through the GIF to the GS, which draws it: the dark blue cloud, the floating cubes and towers
-> and "Sony Computer Entertainment", as on a real PS2 (`--screenshot` saves the picture). With a disc image (`--disc`) and `--fast-boot`, GTA III starts: its program
+> and "Sony Computer Entertainment", as on a real PS2 (`--screenshot` saves the picture). With a disc image (`--disc`), GTA III starts (through the BIOS, "PlayStation 2" logo and all, or straight away with `--fast-boot`): its program
 > loads from the disc, it restarts the IOP with the disc's own kernel and modules (all read
 > through the emulated CDVD drive), loads its pad, sound and memory card drivers, starts the
 > sound chip (SPU2), and plays its intro movie (the Rockstar Games logo), decoded by the
@@ -186,8 +186,13 @@ just as the menu would after its animation. From there it's all the game and the
    Presents" follows (about 5 billion), then the Grand Theft Auto III logo movie (about 8
    billion), with the pad polled about once a frame.
 
-Without fast boot, OSDSYS reads the drive's clock every second but never asks what disc is in
-(not looked into yet).
+Without fast boot it goes the way a PS2 does with the disc in at power on: the Sony Computer
+Entertainment animation, then OSDSYS sees a PS2 DVD (it reads the drive's disc type register
+straight from the EE), prints `ExecutePs2GameDisk`, has the drive read the disc's key and
+reads SYSTEM.CNF, checks the program name the key gives matches `BOOT2` (see CLEANROOM.md and
+`disc_key` in `src/iop/cdvd.rs`), starts `rom0:PS2LOGO` (the "PlayStation 2" logo), which
+starts the game. Its first module comes off the disc about 3.5 billion instructions in, and
+from there it's the same as with fast boot.
 
 The IOP's text is collected by watching its modules call IOMAN's `write` to stdout (and the
 kernel's `Kprintf`) through their import tables: that's the same text a PS2 development kit
@@ -275,10 +280,11 @@ measurements from a real PS2 to get right.
 `tests/sound.rs` boots it twice at once with `--wav`, checks both runs made exactly the same
 sound, silent until the boot animation and then the boot sound; it also fast-boots GTA III (if
 it's there) and checks its intro movie's sound comes out through core 0's AutoDMA input.
-They skip themselves if there's no BIOS. One more (`tests/disc.rs`) fast-boots GTA III, if
-there's an image of it in `~/Games/PS2` (or one named by `GS2_DISC`), and checks the game
-reboots the IOP from the disc, loads its drivers, and plays its intro movie (checking the
-picture for the movie's green lines).
+They skip themselves if there's no BIOS. Two more (`tests/disc.rs`) need GTA III, an image of
+it in `~/Games/PS2` (or one named by `GS2_DISC`): one fast-boots it and checks the game reboots
+the IOP from the disc, loads its drivers, and plays its intro movie (checking the picture for
+the movie's green lines); the other boots it through the whole BIOS, without fast boot, until
+the game loads its first module from the disc.
 
 ## What's there so far
 

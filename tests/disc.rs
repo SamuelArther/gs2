@@ -51,3 +51,28 @@ fn gta3_fast_boots_loads_its_iop_modules_from_the_disc_and_plays_its_intro_movie
     assert!(ipu.macroblocks[1] > 10_000 && ipu.macroblocks[2] > 10_000, "IPU macroblocks (IDEC, BDEC, CSC, PACK): {:?}", ipu.macroblocks);
     assert!(seen > 3000, "no movie on the screen ({seen} green pixels)");
 }
+
+/// The whole way, as on a PS2 with the disc in the drive at power on: the BIOS starts, its menu
+/// program (OSDSYS) sees a PS2 DVD (reading the disc type register from the EE), reads the
+/// disc's key and SYSTEM.CNF, finds the names match ("ExecutePs2GameDisk", no " !!! !!!"), and
+/// starts the game, which loads its first module from the disc.
+#[test]
+fn gta3_boots_through_the_whole_bios() {
+    let Ok(bios) = gs2::bios::load(None) else { return eprintln!("skipping: no BIOS") };
+    let Some(iso) = disc() else { return eprintln!("skipping: no GTA III disc image") };
+    let mut ps2 = Ps2::new(bios.rom);
+    ps2.quiet();
+    ps2.insert_disc(&iso).unwrap();
+    let loaded = |p: &Ps2| p.bus.iop_io.console.contains("cdrom0:\\SYSTEM\\");
+    let mut steps = 0u64;
+    while steps < 4_000_000_000 && !loaded(&ps2) {
+        for _ in 0..10_000_000 { ps2.step().unwrap(); }
+        steps += 10_000_000;
+    }
+    let (ee, iop) = (&ps2.bus.io.console, &ps2.bus.iop_io.console);
+    println!("the game's first module from the disc after {steps} instructions");
+    assert!(ee.contains("ExecutePs2GameDisk"), "OSDSYS didn't try to start the disc:\n{ee}");
+    assert!(!ee.contains("!!! !!!"), "OSDSYS turned the disc down:\n{ee}");
+    assert!(iop.contains("open name cdrom0:\\SYSTEM.CNF;1"), "{iop}");
+    assert!(loaded(&ps2), "no module from the disc after {steps} instructions:\n{iop}");
+}
