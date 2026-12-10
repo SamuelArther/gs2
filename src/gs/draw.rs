@@ -189,17 +189,23 @@ fn attr(v: &Vertex, fst: bool) -> Attr {
     }
 }
 
-fn mix3(a: &Attr, b: &Attr, c: &Attr, l0: f32, l1: f32, l2: f32) -> Attr {
-    let f = |x: f32, y: f32, z: f32| x * l0 + y * l1 + z * l2;
+/// The attributes at barycentric weights `l1`, `l2` (of `b` and `c`; `a` gets the rest), as
+/// a start value plus steps: like the GS's own interpolation (a start value and a gradient),
+/// an attribute that's the same at all three corners comes out exactly that everywhere. (A
+/// weighted sum doesn't: GTA III's HUD at Z = 0xFFFF came out a hair under in places, and
+/// failed its own GEQUAL depth test against the shadow drawn under it.)
+fn mix3(a: &Attr, b: &Attr, c: &Attr, l1: f64, l2: f64) -> Attr {
+    let (m1, m2) = (l1 as f32, l2 as f32);
+    let f = |x: f32, y: f32, z: f32| x + (y - x) * m1 + (z - x) * m2;
     Attr {
         r: f(a.r, b.r, c.r), g: f(a.g, b.g, c.g), b: f(a.b, b.b, c.b), a: f(a.a, b.a, c.a),
         s: f(a.s, b.s, c.s), t: f(a.t, b.t, c.t), q: f(a.q, b.q, c.q), fog: f(a.fog, b.fog, c.fog),
-        z: a.z * l0 as f64 + b.z * l1 as f64 + c.z * l2 as f64,
+        z: a.z + (b.z - a.z) * l1 + (c.z - a.z) * l2,
     }
 }
 
 fn mix2(a: &Attr, b: &Attr, t: f32) -> Attr {
-    mix3(a, b, b, 1.0 - t, t, 0.0)
+    mix3(a, b, b, t as f64, 0.0)
 }
 
 /// Draw a primitive (PRIM 0-6) from its vertices (the last one is the one that kicked it),
@@ -259,8 +265,7 @@ fn triangle(gs: &mut Raster, st: &State, v0: &Vertex, v1: &Vertex, v2: &Vertex) 
             let sx = px as i64 * 16;
             let w = [edge(p1, p2, sx, sy), edge(p2, p0, sx, sy), edge(p0, p1, sx, sy)];
             if (0..3).any(|i| w[i] < 0 || (w[i] == 0 && !tl[i])) { continue; }
-            let (l0, l1, l2) = ((w[0] as f64 * inv) as f32, (w[1] as f64 * inv) as f32, (w[2] as f64 * inv) as f32);
-            let mut a = mix3(&a0, &a1, &a2, l0, l1, l2);
+            let mut a = mix3(&a0, &a1, &a2, w[1] as f64 * inv, w[2] as f64 * inv);
             if !st.iip { a.r = flat.r; a.g = flat.g; a.b = flat.b; a.a = flat.a; }
             shade(gs, st, px, py, &a);
         }

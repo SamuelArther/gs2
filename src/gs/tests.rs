@@ -100,6 +100,34 @@ fn the_depth_test_keeps_the_nearer_pixel() {
     assert_eq!(mem::read(&g.raster().vram, PSMZ32, 0x100 * 32, 1, 5, 1), 50);
 }
 
+/// A triangle with the same Z at every corner has exactly that Z at every pixel: GTA III draws
+/// its HUD at Z = 0xFFFF, a black shadow and then the text over it with GEQUAL, and with a
+/// hair less than 0xFFFF in places the text failed against its own shadow.
+#[test]
+fn a_flat_triangle_has_exactly_its_corners_z_everywhere() {
+    let mut g = gs();
+    g.write(0x4E, 0x100 | 0xA << 24); // ZBUF at page 0x100, PSMZ16S, written
+    g.write(0x47, 1 << 16 | 2 << 17); // ZTE, GEQUAL
+    // GTA III's clock's first digit (moved 440 pixels left; 12.4 fixed point): its shadow,
+    // 2 pixels down and right, then the digit
+    let tri = |g: &mut Gs, c: u8, d: i32| {
+        g.write(0x00, 3);
+        g.write(0x01, rgba(c, 0, 0, 0));
+        for (x, y) in [(368, 328), (368, 731), (777, 731)] {
+            g.write(0x05, (x + d) as u64 | ((y + d) as u64) << 16 | 0xFFFF << 32);
+        }
+    };
+    tri(&mut g, 1, 32);
+    tri(&mut g, 2, 0);
+    let drawn: Vec<u32> = (0..64).flat_map(|y| (0..64).map(move |x| (x, y))).map(|(x, y)| px(&g, x, y)).filter(|&p| p != 0).collect();
+    assert!(drawn.iter().filter(|&&p| p == 2).count() > 100);
+    // where the digit covers its shadow, it wins everywhere
+    for y in 0..64 { for x in 0..64 {
+        let inside = |x: i32, y: i32| { let (x, y) = (x * 16 - 368, y * 16 - 328); x >= 0 && y < 403 && x * 403 <= y * 409 };
+        if inside(x as i32, y as i32) && inside(x as i32 - 2, y as i32 - 2) { assert_eq!(px(&g, x, y), 2, "({x}, {y})"); }
+    } }
+}
+
 #[test]
 fn alpha_test_fail_modes_and_frame_mask() {
     let mut g = gs();
