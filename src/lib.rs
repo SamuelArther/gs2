@@ -9,6 +9,7 @@ pub mod io;
 pub mod ipu;
 pub mod iop;
 pub mod iso;
+pub mod jit;
 pub mod png;
 pub mod ps2;
 pub mod rescue;

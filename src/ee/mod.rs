@@ -127,6 +127,24 @@ impl Default for Ee {
 pub fn sext32(v: u32) -> u64 { v as i32 as i64 as u64 }
 
 impl Ee {
+    /// Everything about it, as (name, value) pairs, for `jit::lockstep` to compare.
+    pub fn state(&self, o: &mut Vec<(&'static str, u128)>) {
+        for r in &self.gpr { o.push(("ee gpr", *r)); }
+        for (n, v) in [("ee pc", self.pc), ("ee next_pc", self.next_pc), ("ee cur_pc", self.cur_pc),
+            ("ee in_delay", self.in_delay as u32), ("ee branched", self.branched as u32),
+            ("ee irq_wait", self.irq_wait), ("ee sa", self.sa), ("ee fcr31", self.fcr31),
+            ("ee fpu_acc", self.fpu_acc), ("ee wait", self.wait as u32), ("ee pccr", self.cop0.pccr),
+            ("ee pcr0", self.cop0.pcr[0]), ("ee pcr1", self.cop0.pcr[1])] { o.push((n, v as u128)); }
+        o.push(("ee hi", self.hi));
+        o.push(("ee lo", self.lo));
+        o.push(("ee steps", self.steps as u128));
+        for r in &self.fpr { o.push(("ee fpr", *r as u128)); }
+        for r in &self.cop0.regs { o.push(("ee cop0", *r as u128)); }
+        for e in &self.cop0.tlb {
+            o.push(("ee tlb", (e.pagemask as u128) << 96 | (e.entryhi as u128) << 64 | (e.entrylo0 as u128) << 32 | e.entrylo1 as u128));
+        }
+    }
+
     pub fn new() -> Ee {
         Ee {
             gpr: [0; 32],

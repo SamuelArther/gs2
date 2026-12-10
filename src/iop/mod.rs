@@ -103,6 +103,21 @@ impl Default for Iop {
 }
 
 impl Iop {
+    /// Everything about it, as (name, value) pairs, for `jit::lockstep` to compare.
+    pub fn state(&self, o: &mut Vec<(&'static str, u128)>) {
+        for r in &self.regs { o.push(("iop reg", *r as u128)); }
+        for r in &self.cop0_misc { o.push(("iop cop0", *r as u128)); }
+        for (n, v) in [("iop hi", self.hi), ("iop lo", self.lo), ("iop pc", self.pc), ("iop next_pc", self.next_pc),
+            ("iop cur_pc", self.cur_pc), ("iop load reg", self.load.0 as u32), ("iop load", self.load.1),
+            ("iop pending reg", self.pending.0 as u32), ("iop pending", self.pending.1), ("iop written", self.written as u32),
+            ("iop branch", self.branch as u32), ("iop in_delay", self.in_delay as u32),
+            ("iop branch_taken", self.branch_taken as u32), ("iop taken_slot", self.taken_slot as u32),
+            ("iop sr", self.sr), ("iop cause", self.cause), ("iop epc", self.epc), ("iop badvaddr", self.badvaddr)] {
+            o.push((n, v as u128));
+        }
+        o.push(("iop steps", self.steps as u128));
+    }
+
     pub fn new() -> Iop {
         Iop {
             regs: [0; 32],

@@ -172,6 +172,26 @@ fn to_device(c: usize, chcr: u32) -> bool {
 }
 
 impl Dmac {
+    /// Everything about it, as (name, value) pairs, for `jit::lockstep` to compare.
+    pub fn state(&self, o: &mut Vec<(&'static str, u128)>) {
+        for c in &self.ch {
+            o.push(("dma chcr madr qwc tadr", (c.chcr as u128) << 96 | (c.madr as u128) << 64 | (c.qwc as u128) << 32 | c.tadr as u128));
+            o.push(("dma asr sadr", (c.asr[0] as u128) << 64 | (c.asr[1] as u128) << 32 | c.sadr as u128));
+            let phase = match c.phase {
+                Phase::Idle => 0,
+                Phase::Tag => 1,
+                Phase::Data { end, ring, stall } => 2 | (end as u32) << 2 | (ring as u32) << 3 | (stall as u32) << 4,
+            };
+            o.push(("dma phase block stalled", (phase as u128) << 64 | (c.block as u128) << 32 | c.stalled as u128));
+        }
+        for (n, v) in [("dma ctrl", self.ctrl), ("dma stat", self.stat), ("dma pcr", self.pcr), ("dma sqwc", self.sqwc),
+            ("dma rbsr", self.rbsr), ("dma rbor", self.rbor), ("dma stadr", self.stadr), ("dma enable", self.enable),
+            ("dma slice", self.slice), ("dma running", self.running), ("dma half", self.half as u32)] { o.push((n, v as u128)); }
+        o.push(("dma current", self.current.map_or(u128::MAX, |c| c as u128)));
+        for m in &self.moved { o.push(("dma moved", *m as u128)); }
+        o.push(("dma busy_clocks", self.busy_clocks as u128));
+    }
+
     pub fn new() -> Dmac {
         Dmac {
             ch: [Channel::default(); CHANNELS],

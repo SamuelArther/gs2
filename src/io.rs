@@ -139,6 +139,17 @@ impl Default for Io {
 }
 
 impl Io {
+    /// Everything about it, as (name, value) pairs, for `jit::lockstep` to compare.
+    pub fn state(&self, o: &mut Vec<(&'static str, u128)>) {
+        for (n, v) in [("intc_stat", self.intc_stat), ("intc_mask", self.intc_mask), ("mch_ricm", self.mch_ricm),
+            ("mch_drd", self.mch_drd), ("rdram_next_id", self.rdram_next_id)] { o.push((n, v as u128)); }
+        for (n, v) in [("io ee_cycles", self.ee_cycles), ("io owed", self.owed), ("io horizon", self.horizon)] { o.push((n, v as u128)); }
+        for t in &self.timers {
+            o.push(("timer", (t.count as u128) << 96 | (t.mode as u128) << 64 | (t.comp as u128) << 32 | t.hold as u128));
+            o.push(("timer partial", t.partial as u128));
+        }
+    }
+
     pub fn new() -> Io {
         Io {
             stub: HashMap::new(),
@@ -277,6 +288,10 @@ impl Io {
         self.owed += 1;
         if self.owed >= self.horizon { self.catch_up(); }
     }
+
+    /// How many more EE cycles until the timers do something (`tick1` catches up on the cycle
+    /// that makes this 0).
+    pub fn cycles_to_event(&self) -> u64 { self.horizon.saturating_sub(self.owed).max(1) }
 
     /// Give the timers the cycles they're owed.
     fn catch_up(&mut self) {

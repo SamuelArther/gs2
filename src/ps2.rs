@@ -39,6 +39,16 @@ pub struct Ps2 {
     /// the emulated machine between steps, other than through `bus.write32` and friends,
     /// should call `wake`.)
     devices_quiet: bool,
+    /// Run in blocks (`run_block`), the way a recompiler will: `GS2_JIT=1`. Off by default,
+    /// and the default way (`step`) doesn't change with it.
+    pub jit: bool,
+    /// For checking the lockstep harness (`jit::lockstep`): flip a bit of EE register 1 after
+    /// block number N, a deliberate difference it has to catch at exactly that block.
+    pub jit_inject: Option<u64>,
+    /// blocks run so far
+    pub jit_blocks: u64,
+    /// steps that looked at the devices properly (not the quiet way), for blocks to end at
+    looked: u64,
 }
 
 /// Holding buttons down (see `pad.rs` for the bits) from EE cycle `at` for `len` cycles.
@@ -60,7 +70,8 @@ pub enum Outcome {
 
 impl Ps2 {
     pub fn new(bios: Vec<u8>) -> Ps2 {
-        Ps2 { ee: Ee::new(), iop: Iop::new(), bus: Bus::new(bios), cycles: 0, trace: false, trace_iop: false, fast_boot: false, boot_note: None, presses: vec![], devices_quiet: false }
+        Ps2 { ee: Ee::new(), iop: Iop::new(), bus: Bus::new(bios), cycles: 0, trace: false, trace_iop: false, fast_boot: false, boot_note: None, presses: vec![], devices_quiet: false,
+            jit: std::env::var("GS2_JIT").is_ok_and(|v| v == "1"), jit_inject: None, jit_blocks: 0, looked: 0 }
     }
 
     /// Put a disc image in the drive.
@@ -134,6 +145,7 @@ impl Ps2 {
         if self.devices_quiet && !self.bus.touched && self.bus.vus_idle() {
             self.bus.tick_vus_idle();
         } else {
+            self.looked += 1;
             self.bus.touched = false;
             self.bus.tick_vus();
             // (looked at before taking: taking writes, and this runs every cycle)
@@ -187,9 +199,74 @@ impl Ps2 {
 
     /// Run up to `steps` EE instructions (and the IOP alongside).
     pub fn run(&mut self, steps: u64) -> Outcome {
+        if self.jit { return self.run_blocks(steps); }
+        self.run_steps(steps)
+    }
+
+    /// `run` a `step` at a time. (This is the only place in GS2 itself that calls `step`, so
+    /// the compiler builds `step`, and the EE's, into this loop: anything else that wants to
+    /// step comes through here, `run_steps(1)`.)
+    #[inline(never)]
+    pub fn run_steps(&mut self, steps: u64) -> Outcome {
         for _ in 0..steps {
             if let Err(stop) = self.step() { return Outcome::Stopped(stop); }
         }
         Outcome::Finished
+    }
+
+    /// Steps so far that looked at the devices properly (not the quiet way): where blocks end.
+    pub fn looked(&self) -> u64 { self.looked }
+
+    // ---- blocks (the recompiler plan's stage 0: see `jit`) ------------------------------------
+
+    /// `run`, a block at a time.
+    #[inline(never)]
+    fn run_blocks(&mut self, steps: u64) -> Outcome {
+        let mut left = steps;
+        while left > 0 {
+            match self.run_block(left) {
+                Ok(n) => left -= n,
+                Err((_, stop)) => return Outcome::Stopped(stop),
+            }
+        }
+        Outcome::Finished
+    }
+
+    /// Run one block of at most `limit` EE instructions, and say how many ran. On a stop,
+    /// how many ran before the one that stopped (which, as with `step`, is part done).
+    ///
+    /// A block is the stretch a recompiled block may cover with nothing changed: it only starts
+    /// when the devices next to the EE are quiet and untouched (and with no trace, no button
+    /// presses and no fast boot waiting), and it ends at the IOP's next turn, before the EE
+    /// timers' next event, or straight after the EE touches a register (or starts a VU). Inside
+    /// it, all each cycle needs besides the instruction is the DMAC's clock going by, the timers
+    /// being owed one more cycle (their next event can't come before the block's last cycle)
+    /// and the count. For now each instruction is still a whole `step`; a recompiled block
+    /// will take their place (and owe the timers the whole block at once). `jit::lockstep`
+    /// checks all of it against `step` alone.
+    pub fn run_block(&mut self, limit: u64) -> Result<u64, (u64, Stop)> {
+        self.jit_blocks += 1;
+        let r = self.block(limit);
+        if self.jit_inject == Some(self.jit_blocks) { self.ee.gpr[1] ^= 1; }
+        r
+    }
+
+    fn block(&mut self, limit: u64) -> Result<u64, (u64, Stop)> {
+        // (`step`'s quiet way, as it is before the first instruction)
+        let ok = self.devices_quiet && !self.bus.touched && self.bus.vus_idle()
+            && !self.fast_boot && !self.trace && self.presses.is_empty();
+        let n = if !ok || limit <= 1 {
+            1
+        } else {
+            // up to and including the cycle after which the IOP has its turn
+            let to_iop = EE_PER_IOP - self.cycles % EE_PER_IOP;
+            to_iop.min(limit).min(self.bus.io.cycles_to_event())
+        };
+        let looked = self.looked;
+        for i in 0..n {
+            if let Outcome::Stopped(stop) = self.run_steps(1) { return Err((i, stop)); }
+            if self.looked != looked { return Ok(i + 1); }
+        }
+        Ok(n)
     }
 }

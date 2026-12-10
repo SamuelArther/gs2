@@ -100,6 +100,13 @@ The GS draws on a second thread, so the rest of the PS2 keeps going while it doe
 that looks at its memory waits for the drawing first, so the result is the same either way).
 `GS2_GS_THREAD=0` draws on the same thread instead.
 
+A recompiler (turning PS2 code into PC code, for speed) is being built, step by step, and only
+counts once it's checked to do exactly what the normal way does. So far there are its blocks:
+`GS2_JIT=1` runs the EE a block at a time (still interpreting each instruction), and
+`cargo run --release --example lockstep -- STEPS [MEM_EVERY] [DISC]` runs a machine in blocks
+next to one going a step at a time, comparing them after every block. Without `GS2_JIT=1`
+nothing changes.
+
 If GS2 hits a bug in itself (a Rust panic, on the main thread or the GS's drawing thread), it
 doesn't just crash: it saves the memory card straight away to a separate rescue file beside
 it, `slot1.ps2.rescue-YYYYMMDD-HHMMSS.ps2` (local time, UTC with a Z after it off Windows; `-2`,
