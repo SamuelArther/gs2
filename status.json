@@ -7,13 +7,13 @@
   "suites": [
     {
       "name": "Unit tests",
-      "expected": 245,
-      "executed": 245,
-      "pass": 245,
+      "expected": 246,
+      "executed": 246,
+      "pass": 246,
       "fail": 0,
       "skip": 0,
       "missing": 0,
-      "commit": "9846707",
+      "commit": "3ce5a25",
       "date": "2026-12-09",
       "command": "python tools/verify.py (clean worktree)",
       "where": "local",
