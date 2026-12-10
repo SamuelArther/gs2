@@ -116,10 +116,6 @@ pub struct Vu {
     pub itop: u16,
     /// VU1: XGKICK addresses (in quadwords) waiting for the GIF, which isn't emulated yet
     pub gif_kicks: Vec<u32>,
-    /// the integer register the instruction running now changed, and its old value; and the
-    /// same for the instruction before it (see `branch_vi`)
-    vi_written: Option<(usize, u16)>,
-    vi_before: Option<(usize, u16)>,
     /// integer registers still being loaded (ILW / ILWR): (ready, register, value)
     vi_pending: VecDeque<(u64, usize, u32)>,
     /// stop after the delay slot because of a D (1) or T (2) bit on a branch
@@ -170,8 +166,6 @@ impl Vu {
             gif_kicks: Vec::new(),
             started_at: 0,
             error: None,
-            vi_written: None,
-            vi_before: None,
             vi_pending: VecDeque::new(),
             stop_after_slot: 0,
         }
@@ -191,19 +185,7 @@ impl Vu {
     /// Write an integer register (16 bits; VI00 stays 0).
     pub fn set_vi(&mut self, n: usize, v: u32) {
         if n & 15 != 0 {
-            self.vi_written = Some((n & 15, self.vi[n & 15]));
             self.vi[n & 15] = v as u16;
-        }
-    }
-
-    /// An integer register as a conditional branch sees it. A branch reads its registers a
-    /// stage early, so if the instruction just before it changed the register, the branch
-    /// still sees the old value. (Sony's manual says to leave a gap there; real programs
-    /// that don't, get the old value.)
-    pub fn branch_vi(&self, n: usize) -> u16 {
-        match self.vi_before {
-            Some((r, old)) if r == n & 15 => old,
-            _ => self.vi[n & 15],
         }
     }
 

@@ -760,20 +760,22 @@ fn integer_loads_make_the_next_user_wait() {
 }
 
 #[test]
-fn a_branch_sees_the_old_value_of_a_register_changed_just_before_it() {
+fn a_branch_sees_a_register_changed_just_before_it() {
+    // GTA III's clipping code tests FCAND's answer with the very next branch
     let mut vu = vu_with(0, &[
-        (NOPU, iaddi(1, 0, 1)),           // 0
-        (NOPU, iaddi(1, 0, 0)),           // 1: vi1 = 0...
-        (NOPU, ibne(0, 1, 2)),            // 2: ...but the branch sees 1: taken, to 5
+        (NOPU, iaddi(1, 0, 5)),           // 0
+        (NOPU, fcand(0xFF_FFFF)),         // 1: no clip flags: vi1 = 0...
+        (NOPU, ibeq(0, 1, 2)),            // 2: ...and the branch sees 0: taken, to 5
         (NOPU, NOPL),                     // 3
         (NOPU, iaddi(2, 0, 1)),           // 4: skipped
-        (NOPU, NOPL),                     // 5: with a gap, it sees the new value
-        (NOPU, ibne(0, 1, 2)),            // 6: not taken
+        (NOPU, iaddi(1, 0, 1)),           // 5: vi1 = 1
+        (NOPU, ibne(0, 1, 2)),            // 6: taken, to 9
         (NOPU, NOPL),                     // 7
-        (NOPU, iaddi(3, 0, 1)),           // 8: runs
+        (NOPU, iaddi(3, 0, 1)),           // 8: skipped
+        (NOPU, NOPL),                     // 9
     ]);
     run(&mut vu);
-    assert_eq!((vu.vi[2], vu.vi[3]), (0, 1));
+    assert_eq!((vu.vi[2], vu.vi[3]), (0, 0));
 }
 
 #[test]

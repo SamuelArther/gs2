@@ -380,9 +380,7 @@ impl Vu {
             0x24 => out.branch = Some(vi(self, is) * 8),                                    // JR
             0x25 => { let to = vi(self, is) * 8; self.set_vi(it, link); out.branch = Some(to) } // JALR
             0x28..=0x2F => {
-                // (conditional branches see an integer register as it was before the
-                // instruction just before them changed it: see `branch_vi`)
-                let (a, b) = (self.branch_vi(is) as i16, self.branch_vi(it) as i16);
+                let (a, b) = (vi(self, is) as i16, vi(self, it) as i16);
                 let taken = match op >> 25 {
                     0x28 => a == b,
                     0x29 => a != b,

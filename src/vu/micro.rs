@@ -16,8 +16,13 @@
 //! - Integer instructions are done in one cycle, except integer loads (ILW, ILWR), which take
 //!   4 like the float loads, and make an instruction that needs the register wait.
 //! - FCSET and FSSET also take 4 cycles to change the flags.
-//! - A conditional branch sees an integer register as it was before the instruction right
-//!   before the branch changed it (see `Vu::branch_vi`).
+//! - A conditional branch sees the integer register an instruction right before it just
+//!   changed. ps2tek ("VU Pipelining", Integer Pipeline): "all integer instructions have a
+//!   latency of 1 cycle due to pipeline bypassing", and integer loads go down the FMAC
+//!   pipeline with its hazard checks (so a branch on an ILW/ILWR answer waits for it, like
+//!   any other reader). The docs don't spell out branches, or flag reads like FCAND / FMAND /
+//!   FSAND, as readers of that bypass: treating them the same is GS2's choice, and it matches
+//!   what GTA III needs (its clipping code tests FCAND's answer with the very next branch).
 //! - If both halves of a pair write the same float register, the upper one wins and the
 //!   lower one's answer is thrown away (all of it, even fields the upper one didn't write).
 //! - ACC is passed straight down the float pipeline, so MULA followed by MADD never waits.
@@ -85,7 +90,6 @@ impl Vu {
             Ok(u) => u,
             Err(e) => return self.fail(pc, upper, lower, e),
         };
-        self.vi_written = None;
         let low = if upper & BIT_I != 0 {
             LowerOut::default()
         } else {
@@ -94,7 +98,6 @@ impl Vu {
                 Err(e) => return self.fail(pc, upper, lower, e),
             }
         };
-        self.vi_before = self.vi_written.take();
         let branched = low.branch.is_some();
         // a branch in the pair before this one lands after this pair (its delay slot)
         let landing = self.branch_to.take();
@@ -222,7 +225,6 @@ impl Vu {
         self.stop_after_slot = 0;
         while let Some(p) = self.pending.pop_front() { self.apply(p); }
         while let Some((_, reg, v)) = self.vi_pending.pop_front() { self.set_vi(reg, v); }
-        self.vi_before = None;
         if let Some(b) = self.q_busy.take() {
             self.q = b.job.value;
             self.set_div_flags(b.job.flags);
