@@ -35,9 +35,15 @@ const USAGE: &str = "usage: gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--scre
                 l1 l2 l3 r1 r2 r3
   --steps N     how many instructions to run (default 50,000,000; 1500M and 2.5G work too)
   --trace       print every EE instruction as it runs (use a small --steps!)
-  --trace-iop   print every IOP instruction as it runs";
+  --trace-iop   print every IOP instruction as it runs
+
+exit codes: 0 ran all the instructions; 1 the PS2 hit something GS2 can't do yet;
+  2 a problem with what was asked (a file, an option); 3 GS2 hit a bug in itself (a panic)
+  and stopped: the memory card was saved to a separate rescue file beside it
+  (CARD.rescue-YYYYMMDD-HHMMSS.ps2) and the card file itself was left as it was";
 
 fn main() {
+    catch_panics();
     let mut bios_choice = None;
     let mut disc = None;
     let mut fast_boot = false;
@@ -113,40 +119,59 @@ fn main() {
     // to see where the BIOS is spending its time
     let watch = steps.min(2000);
     let mut recorder = video.as_ref().map(|f| Recorder::start(f).unwrap_or_else(|e| fail(&e)));
-    let mut outcome = match recorder.as_mut() {
-        None => ps2.run(steps - watch),
-        Some(r) => {
-            // a frame every two fields
-            let mut left = steps - watch;
-            loop {
-                let n = left.min(Recorder::PER_FRAME);
-                let o = ps2.run(n);
-                left -= n;
-                r.frame(ps2.bus.gif.gs.picture());
-                if o != Outcome::Finished || left == 0 { break o; }
+    let test_panic = TestPanic::from_env();
+    // A bug in GS2 (a panic, on this thread or the GS's drawing thread) is caught here, around
+    // the whole run (nothing is added to each step), and `rescue` saves the memory card and
+    // stops cleanly: see rescue.rs.
+    PANICKED.lock().unwrap_or_else(|e| e.into_inner()).guarded = true;
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let run = |ps2: &mut Ps2, n: u64| match &test_panic {
+            None => ps2.run(n),
+            Some(t) => t.run(ps2, n),
+        };
+        let mut outcome = match recorder.as_mut() {
+            None => run(&mut ps2, steps - watch),
+            Some(r) => {
+                // a frame every two fields
+                let mut left = steps - watch;
+                loop {
+                    let n = left.min(Recorder::PER_FRAME);
+                    let o = run(&mut ps2, n);
+                    left -= n;
+                    r.frame(ps2.bus.gif.gs.picture());
+                    if o != Outcome::Finished || left == 0 { break o; }
+                }
+            }
+        };
+        let mut recent = BTreeSet::new();
+        let mut recent_iop = BTreeSet::new();
+        if outcome == Outcome::Finished {
+            for _ in 0..watch {
+                recent.insert(ps2.ee.pc);
+                recent_iop.insert(ps2.iop.pc);
+                if let Err(stop) = ps2.step() { outcome = Outcome::Stopped(stop); break; }
             }
         }
+        // the drawing thread has done everything (a bug there shows up here at the latest)
+        drop(ps2.bus.gif.gs.raster());
+        let secs = started.elapsed().as_secs_f64();
+        if let Some(n) = &ps2.boot_note { println!("[gs2] {n}"); }
+        if let Some(f) = &screenshot {
+            match ps2.bus.gif.gs.picture() {
+                Some((w, h, px)) => match std::fs::write(f, gs2::png::encode(w, h, &px)) {
+                    Ok(()) => println!("[gs2] saved the picture ({w}x{h}) to {f}"),
+                    Err(e) => println!("[gs2] couldn't save {f}: {e}"),
+                },
+                None => println!("[gs2] no picture to save: the display is off"),
+            }
+        }
+        (outcome, recent, recent_iop, secs)
+    }));
+    let (outcome, recent, recent_iop, secs) = match ran {
+        Ok(r) => r,
+        Err(p) => rescue(&mut ps2, &*p, memcard.as_deref(), video.as_deref().zip(recorder), wav.as_deref()),
     };
-    let mut recent = BTreeSet::new();
-    let mut recent_iop = BTreeSet::new();
-    if outcome == Outcome::Finished {
-        for _ in 0..watch {
-            recent.insert(ps2.ee.pc);
-            recent_iop.insert(ps2.iop.pc);
-            if let Err(stop) = ps2.step() { outcome = Outcome::Stopped(stop); break; }
-        }
-    }
-    let secs = started.elapsed().as_secs_f64();
-    if let Some(n) = &ps2.boot_note { println!("[gs2] {n}"); }
-    if let Some(f) = &screenshot {
-        match ps2.bus.gif.gs.picture() {
-            Some((w, h, px)) => match std::fs::write(f, gs2::png::encode(w, h, &px)) {
-                Ok(()) => println!("[gs2] saved the picture ({w}x{h}) to {f}"),
-                Err(e) => println!("[gs2] couldn't save {f}: {e}"),
-            },
-            None => println!("[gs2] no picture to save: the display is off"),
-        }
-    }
+    PANICKED.lock().unwrap_or_else(|e| e.into_inner()).guarded = false;
 
     if let (Some(f), Some(card)) = (&memcard, &mut ps2.bus.iop_io.sio2.memcards[0]) {
         match card.save(f) {
@@ -236,6 +261,144 @@ fn main() {
         println!("[gs2] the IOP printed:\n{}", ps2.bus.iop_io.console);
     }
     if matches!(outcome, Outcome::Stopped(_)) { std::process::exit(1); }
+}
+
+/// The first panic (a bug in GS2) on any thread: what it said, where, and on which thread.
+/// While `guarded`, the panic hook just notes it and `rescue` tells the user; otherwise
+/// Rust's usual panic message is printed too.
+struct Panicked {
+    guarded: bool,
+    first: Option<(String, String, String)>,
+}
+
+static PANICKED: std::sync::Mutex<Panicked> = std::sync::Mutex::new(Panicked { guarded: false, first: None });
+
+fn catch_panics() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let mut p = PANICKED.lock().unwrap_or_else(|e| e.into_inner());
+        if p.first.is_none() {
+            let place = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "?".into());
+            let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+            p.first = Some((gs2::rescue::panic_message(info.payload()), place, thread));
+        }
+        let quiet = p.guarded && std::env::var_os("RUST_BACKTRACE").is_none();
+        drop(p);
+        if !quiet { usual(info); }
+    }));
+}
+
+/// GS2 panicked while running the PS2 (`why`). Save the memory card to a rescue file
+/// (never over the card file: the card in memory may be in the middle of a save), finish a
+/// --video or --wav with what there is so far, say what happened and stop with `PANIC_EXIT`.
+fn rescue(ps2: &mut Ps2, why: &(dyn std::any::Any + Send), memcard: Option<&std::path::Path>,
+          video: Option<(&str, Recorder)>, wav: Option<&str>) -> ! {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let first = PANICKED.lock().unwrap_or_else(|e| e.into_inner()).first.clone();
+    let (what, place, thread) = first.unwrap_or_else(|| (gs2::rescue::panic_message(why), "?".into(), "main".into()));
+    let say = |s: &str| eprintln!("[gs2] {s}");
+    eprintln!();
+    say("--------------------------------------------------------------------------------");
+    say("GS2 hit a bug in itself and has to stop. Saving what it can first...");
+    // 1. the memory card, first (each step on its own, so one going wrong doesn't stop the rest)
+    let card = match (memcard, ps2.bus.iop_io.sio2.memcards[0].as_ref()) {
+        (Some(f), Some(card)) if card.dirty => {
+            Some(match catch_unwind(AssertUnwindSafe(|| gs2::rescue::save_card(f, &card.data))) {
+                Ok(Ok(to)) => Ok((f, to)),
+                Ok(Err(e)) => Err((f, e.to_string())),
+                Err(p) => Err((f, gs2::rescue::panic_message(&*p))),
+            })
+        }
+        (Some(f), Some(_)) => Some(Err((f, String::new()))),
+        _ => None,
+    };
+    // 2. an emergency save state (TODO in rescue.rs: GS2 has no save states yet)
+    let state = catch_unwind(AssertUnwindSafe(|| gs2::rescue::save_state(ps2))).unwrap_or(None);
+    // 3. what's been recorded so far
+    let audio = catch_unwind(AssertUnwindSafe(|| ps2.bus.iop_io.spu2.take_audio())).unwrap_or_default();
+    let video = video.map(|(f, r)| (f, catch_unwind(AssertUnwindSafe(|| r.finish(f, &audio))).unwrap_or_else(|p| Err(gs2::rescue::panic_message(&*p)))));
+    let wav = wav.map(|f| (f, std::fs::write(f, gs2::iop::spu2::wav(&audio))));
+
+    let on = if thread == "main" { String::new() } else { format!(" (on the \"{thread}\" thread)") };
+    say(&format!("what went wrong: {what}"));
+    say(&format!("where: {place}{on}, after {} instructions", ps2.ee.steps));
+    match &card {
+        Some(Ok((f, to))) => {
+            say("your saves are safe. Everything the game saved this run is in a rescue copy of the memory card:");
+            say(&format!("    {}", to.display()));
+            say(&format!("the memory card file itself ({}) was left exactly as it was before this run.", f.display()));
+            say(&format!("to carry on with the rescued saves: gs2 --memcard \"{}\"", to.display()));
+            say("(if the game was in the middle of saving when this happened, that one save may be broken in the rescue copy)");
+        }
+        Some(Err((f, e))) if e.is_empty() => {
+            say(&format!("the game didn't save anything this run, so there was nothing to rescue: the memory card file ({}) is as it was.", f.display()));
+        }
+        Some(Err((f, e))) => {
+            say(&format!("couldn't write the rescue copy of the memory card: {e}"));
+            say(&format!("the memory card file itself ({}) was left exactly as it was before this run (anything saved this run is lost).", f.display()));
+        }
+        None => say("there was no memory card in, so there were no saves to rescue."),
+    }
+    match state {
+        Some(Ok(to)) => say(&format!("an emergency save state is at {}", to.display())),
+        Some(Err(e)) => say(&format!("couldn't write an emergency save state: {e}")),
+        None => {}
+    }
+    if let Some((f, r)) = &video {
+        match r {
+            Ok(frames) => say(&format!("the video up to here ({frames} frames) was saved to {f}")),
+            Err(e) => say(&format!("couldn't finish the video {f}: {e}")),
+        }
+    }
+    if let Some((f, r)) = &wav {
+        match r {
+            Ok(()) => say(&format!("the sound up to here was saved to {f}")),
+            Err(e) => say(&format!("couldn't save the sound to {f}: {e}")),
+        }
+    }
+    say(&format!("GS2 stopped safely (exit code {}). If you report this bug, include these lines.", gs2::rescue::PANIC_EXIT));
+    say("--------------------------------------------------------------------------------");
+    std::process::exit(gs2::rescue::PANIC_EXIT);
+}
+
+/// `GS2_TEST_PANIC_AT=N` (or `gs@N`): for tests of the panic path only. After N instructions it
+/// writes a marker into the memory card in slot 1 (as if the game had saved), then panics,
+/// on this thread or (gs@) on the GS's drawing thread. Read once before the run; when it isn't
+/// set (always, outside tests) the run is exactly as before.
+struct TestPanic {
+    at: u64,
+    gs: bool,
+}
+
+/// What `GS2_TEST_PANIC_AT` writes into the card, at `TEST_PANIC_MARK_AT`.
+const TEST_PANIC_MARK: &[u8] = b"GS2_TEST_PANIC_AT saved this";
+const TEST_PANIC_MARK_AT: usize = 0x1_0000;
+
+impl TestPanic {
+    fn from_env() -> Option<TestPanic> {
+        let v = std::env::var("GS2_TEST_PANIC_AT").ok()?;
+        let (gs, n) = match v.strip_prefix("gs@") { Some(n) => (true, n), None => (false, v.as_str()) };
+        let at = count(n).unwrap_or_else(|| fail(&format!("GS2_TEST_PANIC_AT wants N or gs@N, not \"{v}\"")));
+        Some(TestPanic { at, gs })
+    }
+
+    /// `ps2.run(n)`, panicking on the way if it gets to `at`.
+    fn run(&self, ps2: &mut Ps2, n: u64) -> Outcome {
+        if ps2.cycles + n < self.at { return ps2.run(n); }
+        let before = self.at.saturating_sub(ps2.cycles);
+        let o = ps2.run(before);
+        if o != Outcome::Finished { return o; }
+        if let Some(card) = ps2.bus.iop_io.sio2.memcards[0].as_mut() {
+            card.data[TEST_PANIC_MARK_AT..][..TEST_PANIC_MARK.len()].copy_from_slice(TEST_PANIC_MARK);
+            card.dirty = true;
+        }
+        let why = format!("GS2_TEST_PANIC_AT: a test panic after {} instructions", ps2.cycles);
+        if self.gs {
+            ps2.bus.gif.gs.test_panic_drawing(&why);
+            drop(ps2.bus.gif.gs.raster());
+        }
+        panic!("{why}");
+    }
 }
 
 fn fail(msg: &str) -> ! {

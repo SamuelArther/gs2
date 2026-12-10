@@ -79,10 +79,19 @@ impl Memcard {
         Ok(c)
     }
 
-    /// Save the card if it was written to; says whether it was.
+    /// Save the card if it was written to; says whether it was. It's written beside the card
+    /// file first (`<file>.saving`) and only then put in its place, so if GS2 stops part way
+    /// through, the card file is still the old one, whole.
     pub fn save(&mut self, path: &Path) -> std::io::Result<bool> {
         if !self.dirty { return Ok(false); }
-        std::fs::write(path, &self.data)?;
+        let mut saving = path.as_os_str().to_owned();
+        saving.push(".saving");
+        let saving = PathBuf::from(saving);
+        let mut f = std::fs::File::create(&saving)?;
+        std::io::Write::write_all(&mut f, &self.data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&saving, path)?;
         self.dirty = false;
         Ok(true)
     }

@@ -63,6 +63,26 @@ The GS draws on a second thread, so the rest of the PS2 keeps going while it doe
 that looks at its memory waits for the drawing first, so the result is the same either way).
 `GS2_GS_THREAD=0` draws on the same thread instead.
 
+If GS2 hits a bug in itself (a Rust panic, on the main thread or the GS's drawing thread), it
+doesn't just crash: it saves the memory card straight away to a separate rescue file beside
+it, `slot1.ps2.rescue-YYYYMMDD-HHMMSS.ps2` (local time, UTC with a Z after it off Windows; `-2`,
+`-3`... if that name's taken),
+and never over the card file, which is left exactly as it was before the run (the card in
+memory may be in the middle of a save, and the old card file is known to be good). A
+`--video` or `--wav` being made is finished with what there is so far. Then it says what went
+wrong and where, where the rescue card is, and stops with exit code 3. To carry on with the
+rescued saves, use `--memcard` with the rescue file. (GS2 has no save states yet; when it
+does, an emergency save state goes in its own file too: see `src/rescue.rs`.) The normal save
+at the end is written beside the card first and then put in its place, so it's never half
+written either.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | ran all the instructions |
+| 1 | the PS2 hit something GS2 can't do yet |
+| 2 | a problem with what was asked (a file, an option) |
+| 3 | GS2 hit a bug in itself and stopped safely (memory card in a rescue file, see above) |
+
 GS2 runs in the terminal only. When it's done it says how far the BIOS got: where both CPUs
 are, how many instructions ran, the state of the SIF and the handshake, the hardware registers
 touched most, and everything both CPUs printed on their debug outputs. With the SCPH-30001 BIOS

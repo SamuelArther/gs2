@@ -391,3 +391,21 @@ fn drawing_on_a_second_thread_is_exactly_drawing_straight_away() {
     same(&threaded, &straight, "at the end");
     assert_eq!(threaded.prims, straight.prims);
 }
+
+#[test]
+fn a_panic_on_the_drawing_thread_shows_up_where_the_gs_is_used_with_what_it_said() {
+    for threaded in [false, true] {
+        let mut g = Gs::with_thread(threaded);
+        // (without the thread the drawing, and so the panic, happens straight away)
+        let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { g.test_panic_drawing("a test bug in the drawing"); let _ = g.raster().pixels; }))
+            .expect_err("the panic reaches the GS's user");
+        let said = crate::rescue::panic_message(&*p);
+        assert!(said.contains("a test bug in the drawing"), "threaded {threaded}: {said}");
+        if threaded {
+            assert!(said.starts_with("the GS drawing thread stopped: "), "{said}");
+            // and it keeps saying so (the thread doesn't hang or come back)
+            let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = g.raster().pixels; })).expect_err("still stopped");
+            assert_eq!(crate::rescue::panic_message(&*again), said);
+        }
+    }
+}

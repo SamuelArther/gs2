@@ -137,6 +137,12 @@ impl Gs {
     /// been drawn.
     pub fn raster(&self) -> MutexGuard<'_, Raster> { self.ras.raster() }
 
+    /// For tests of what happens when GS2 has a bug in its drawing: the drawing panics with
+    /// `why` when it gets to this (on the drawing thread, if there is one; the next `raster`
+    /// then panics with it too). Nothing in GS2 calls this but tests and `GS2_TEST_PANIC_AT`.
+    #[doc(hidden)]
+    pub fn test_panic_drawing(&mut self, why: &str) { self.ras.push(Cmd::Panic(why.into())) }
+
     // ---- privileged registers ----------------------------------------------------------
 
     /// A 32-bit read of a privileged register (`offset` from 0x1200_0000).

@@ -65,6 +65,9 @@ pub(super) enum Cmd {
     Image { bits: u32, data: Vec<u128> },
     /// the GS was reset: no transfer
     ResetTransfer,
+    /// a test's stand-in for a bug in the drawing: panics with this, wherever the drawing is
+    /// done (see `Gs::test_panic_drawing`)
+    Panic(String),
 }
 
 impl Raster {
@@ -87,6 +90,7 @@ impl Raster {
                 for d in data { self.image_data(d, bits); }
             }
             Cmd::ResetTransfer => self.transfer = Transfer::default(),
+            Cmd::Panic(why) => panic!("{why}"),
         }
     }
 
@@ -181,10 +185,12 @@ impl Raster {
 const BATCH: usize = 512;
 const LOTS: usize = 1024;
 
-/// The drawing thread: lots of commands go in; `done` counts the lots finished.
+/// The drawing thread: lots of commands go in; `done` counts the lots finished. If the
+/// drawing panics (a bug in GS2), the thread stops and `failed` says what the panic said.
 struct Worker {
     tx: Option<SyncSender<Vec<Cmd>>>,
     done: Arc<(Mutex<u64>, Condvar)>,
+    failed: Arc<Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -261,25 +267,40 @@ impl RasterHandle {
         let w = w.get_or_insert_with(|| {
             let (tx, rx) = sync_channel::<Vec<Cmd>>(LOTS);
             let done = Arc::new((Mutex::new(0u64), Condvar::new()));
-            let (shared, done2) = (self.shared.clone(), done.clone());
+            let failed = Arc::new(Mutex::new(None));
+            let (shared, done2, failed2) = (self.shared.clone(), done.clone(), failed.clone());
             let thread = std::thread::Builder::new()
                 .name("gs2 GS drawing".into())
                 .spawn(move || {
-                    while let Ok(lot) = rx.recv() {
-                        {
-                            let mut r = shared.lock().unwrap();
-                            for cmd in lot { r.run(cmd); }
+                    // (around the whole loop, not each lot: nothing is added to the drawing)
+                    let drew = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        while let Ok(lot) = rx.recv() {
+                            {
+                                let mut r = shared.lock().unwrap();
+                                for cmd in lot { r.run(cmd); }
+                            }
+                            let (n, cv) = &*done2;
+                            *n.lock().unwrap() += 1;
+                            cv.notify_all();
                         }
-                        let (n, cv) = &*done2;
-                        *n.lock().unwrap() += 1;
-                        cv.notify_all();
+                    }));
+                    if let Err(p) = drew {
+                        *failed2.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::rescue::panic_message(&*p));
                     }
                 })
                 .expect("couldn't start the GS drawing thread");
-            Worker { tx: Some(tx), done, thread: Some(thread) }
+            Worker { tx: Some(tx), done, failed, thread: Some(thread) }
         });
-        w.tx.as_ref().unwrap().send(lot).expect("the GS drawing thread stopped");
+        if w.tx.as_ref().unwrap().send(lot).is_err() { Self::stopped(w) }
         self.sent.set(self.sent.get() + 1);
+    }
+
+    /// The drawing thread has stopped (it panicked): panic here too, with what it said, so the
+    /// bug shows up on the thread running the PS2 (where `gs2` catches it, saves the memory
+    /// card and stops cleanly).
+    fn stopped(w: &Worker) -> ! {
+        let why = w.failed.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "it didn't say why".into());
+        panic!("the GS drawing thread stopped: {why}");
     }
 
     /// Wait until every command handed over so far is done, then look at (or change) the memory.
@@ -292,7 +313,8 @@ impl RasterHandle {
                 while *done < self.sent.get() {
                     done = cv.wait_timeout(done, Duration::from_millis(100)).unwrap().0;
                     if *done < self.sent.get() && w.thread.as_ref().is_some_and(|t| t.is_finished()) {
-                        panic!("the GS drawing thread stopped");
+                        drop(done);
+                        Self::stopped(w);
                     }
                 }
             }

@@ -11,6 +11,7 @@ pub mod iop;
 pub mod iso;
 pub mod png;
 pub mod ps2;
+pub mod rescue;
 pub mod sif;
 pub mod vif;
 pub mod vu;
