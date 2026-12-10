@@ -16,8 +16,8 @@ Mode7 (SNES), PSXP (PS1) and NUS0 (N64).
 > through the emulated CDVD drive), loads its pad, sound and memory card drivers, starts the
 > sound chip (SPU2), and plays its intro movie (the Rockstar Games logo), decoded by the
 > emulated MPEG decoder (IPU) and drawn by the GS. A DualShock 2 is plugged into the first
-> controller port (`--press` holds its buttons at set times; there's no window to play in
-> yet). The sound chip makes the PS2's sound (`--wav` saves it): OSDSYS's boot sound with its
+> controller port: play it in GS2's window with the keyboard or a controller (`--press`
+> holds its buttons at set times). The sound chip makes the PS2's sound (`--wav` saves it): OSDSYS's boot sound with its
 > reverb. A memory card is in slot 1 (`~/.gs2/memcards/slot1.ps2`, blank the first time), but the BIOS
 > doesn't accept it yet (see Memory cards below).
 
@@ -35,8 +35,9 @@ keeps a copy in `~/.gs2/bios/`, so it's found from then on even if the original 
 
 ```
 cargo build --release
-gs2                         no game named: pick one from a list of your games
+gs2                         pick a game from a list of your games and play it in a window
 gs2 romdir D:\Games\PS2      where that list comes from (just `gs2 romdir` shows it)
+gs2 --disc GAME.iso         play that disc image in a window
 gs2 --steps 50M             boot just the BIOS in ~/.gs2/bios/ (no disc) for 50 million instructions
 gs2 --bios FILE             boot that BIOS instead
 gs2 --steps N               run N instructions
@@ -59,11 +60,41 @@ gs2 --press start+cross@25G/2s
 gs2 --steps 30G             how many instructions to run (default 50 million)
 gs2 --steps 100 --trace     print every EE instruction as it runs
 gs2 --trace-iop             print every IOP instruction as it runs (use a small --steps!)
+gs2 --window                the window even with the options above, or with no disc (the
+                            BIOS's menu); --steps stops it, --screenshot saves its last picture
+gs2 --hidden --frames 600   the window without showing it or opening the sound (for tests),
+                            closed after 600 TV fields
 ```
 
 The games folder starts out as `~/Games/PS2` (`.iso` disc images) and is kept in
 `~/.gs2/config.json`. In the list, type a game's number to run it (like `gs2 --disc GAME.iso`),
 or part of its name to search.
+
+### Playing in the window
+
+A game (picked from the list, `--disc`, or dropped onto gs2.exe) plays in a window: the
+picture the GS puts out (the same one `--screenshot` saves), the sound from the SPU2 (what
+`--wav` saves), and the DualShock 2 in port 1 played with the keyboard or a controller.
+With `--screenshot`, `--wav`, `--video`, `--steps`, `--trace` or `--trace-iop` there's no
+window and GS2 works as below (add `--window` to get it anyway).
+
+| PS2 | Keyboard | Controller (Xbox-style) |
+| --- | --- | --- |
+| d-pad | arrow keys | d-pad |
+| Cross / Circle / Square / Triangle | X / C / Z / S | A / B / X / Y |
+| L1 / R1 | Q / E | LB / RB |
+| L2 / R2 | 1 / 3 | LT / RT |
+| L3 / R3 | A / D | click the sticks |
+| left / right stick | | the sticks |
+| Start / Select | Enter / Backspace or Right Shift | Start / Back |
+
+F11 or Alt+Enter is fullscreen; Esc or closing the window quits, and the memory card is saved
+as usual. The title bar shows how many TV fields a second GS2 manages (a real PS2: 59.94) and
+how fast that is next to a real PS2. GS2 is still much slower than a real PS2 (about a
+twentieth of its speed), so the game runs in slow motion, and the sound comes out in short
+bits with gaps between them (at its real pitch: it's never stretched). It never runs faster
+than a real PS2. If the PS2 hits something GS2 can't do yet, the last picture stays up (the
+title bar says what happened) until you close it.
 
 The GS draws on a second thread, so the rest of the PS2 keeps going while it does (anything
 that looks at its memory waits for the drawing first, so the result is the same either way).
@@ -89,7 +120,7 @@ written either.
 | 2 | a problem with what was asked (a file, an option) |
 | 3 | GS2 hit a bug in itself and stopped safely (memory card in a rescue file, see above) |
 
-GS2 runs in the terminal only. When it's done it says how far the BIOS got: where both CPUs
+Without the window, GS2 runs in the terminal. When it's done it says how far the BIOS got: where both CPUs
 are, how many instructions ran, the state of the SIF and the handshake, the hardware registers
 touched most, and everything both CPUs printed on their debug outputs. With the SCPH-30001 BIOS
 (v1.10) and `--steps 500000000`, the EE says:

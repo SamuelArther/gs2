@@ -1,7 +1,9 @@
-//! gs2: run the PS2 BIOS (and a disc) on GS2 and report how far it got. No window; the picture,
-//! sound and video can be saved to files.
+//! gs2: run the PS2 BIOS (and a disc) on GS2: in a window to play it (a game, from the list or
+//! --disc), or without one to report how far it got, with the picture, sound and video saved to
+//! files.
 
 mod picker;
+mod window;
 
 use gs2::io::reg_name;
 use gs2::ps2::{Outcome, Ps2};
@@ -11,9 +13,14 @@ use std::collections::BTreeSet;
 /// it's completely done).
 const BANNER: &str = concat!("GS2 ", env!("CARGO_PKG_VERSION"), " beta, part of fROM0. \u{a9} fROM0, Samuel Arther 2026");
 
-const USAGE: &str = "usage: gs2                  pick a game from your games folder (~/Games/PS2) and run it
+const USAGE: &str = "usage: gs2                  pick a game from your games folder (~/Games/PS2) and play it in a window
        gs2 romdir [FOLDER]  show (or change) where your games are
-       gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--screenshot FILE.png] [--wav FILE.wav] [--video FILE.mp4] [--memcard FILE] [--no-memcard] [--press BUTTONS@WHEN]... [--steps N] [--trace] [--trace-iop]
+       gs2 --disc ISO       play that disc image in a window
+       gs2 [--bios FILE] [--disc ISO] [--fast-boot] [--screenshot FILE.png] [--wav FILE.wav] [--video FILE.mp4] [--memcard FILE] [--no-memcard] [--press BUTTONS@WHEN]... [--steps N] [--trace] [--trace-iop] [--window] [--hidden] [--frames N]
+
+  A game (from the list, --disc, or dropped onto gs2) plays in a window. With --screenshot,
+  --wav, --video, --steps, --trace or --trace-iop there's no window: GS2 runs that many
+  instructions (50 million unless --steps says) and reports how far it got.
 
   --bios FILE   the PS2 BIOS to run (default: the 4 MB file in ~/.gs2/bios/); a copy
                 is kept in ~/.gs2/bios/ so it's found from then on
@@ -40,6 +47,15 @@ const USAGE: &str = "usage: gs2                  pick a game from your games fol
   --steps N     how many instructions to run (default 50,000,000; 1500M and 2.5G work too)
   --trace       print every EE instruction as it runs (use a small --steps!)
   --trace-iop   print every IOP instruction as it runs
+  --window      play in a window even with the options above (or with no disc: the BIOS's
+                menu); --steps then stops it after that many instructions, --screenshot
+                saves the window's last picture and --wav the sound it played
+  --hidden      the window, but never shown and with no sound device (for tests)
+  --frames N    close the window after N TV fields (60 a second on a real PS2)
+
+the window's keys:
+";
+const USAGE_END: &str = "
 
 exit codes: 0 ran all the instructions; 1 the PS2 hit something GS2 can't do yet;
   2 a problem with what was asked (a file, an option); 3 GS2 hit a bug in itself (a panic)
@@ -48,6 +64,7 @@ exit codes: 0 ran all the instructions; 1 the PS2 hit something GS2 can't do yet
 
 fn main() {
     catch_panics();
+    let usage = format!("{USAGE}{}{USAGE_END}", window::KEYS_HELP);
     let mut bios_choice = None;
     let mut disc = None;
     let mut fast_boot = false;
@@ -59,6 +76,7 @@ fn main() {
     let mut steps: u64 = 50_000_000;
     let mut trace = false;
     let mut trace_iop = false;
+    let (mut window_asked, mut hidden, mut frames, mut steps_given) = (false, false, None, false);
     // just `gs2`: pick a game from your games folder and put it in the drive
     let all: Vec<String> = std::env::args().skip(1).collect();
     match all.first().map(String::as_str) {
@@ -84,19 +102,31 @@ fn main() {
             "--steps" => {
                 let n = args.next().unwrap_or_default();
                 steps = count(&n).unwrap_or_else(|| fail("--steps needs a number (like 50000000, 1500M or 2.5G)"));
+                steps_given = true;
+            }
+            "--window" => window_asked = true,
+            "--hidden" => hidden = true,
+            "--frames" => {
+                let n = args.next().unwrap_or_default();
+                frames = Some(count(&n).unwrap_or_else(|| fail("--frames needs a number of TV fields (like 600)")));
             }
             "--trace" => trace = true,
             "--trace-iop" => trace_iop = true,
-            "-h" | "--help" => { println!("{BANNER}\n\n{USAGE}"); return; }
+            "-h" | "--help" => { println!("{BANNER}\n\n{usage}"); return; }
             // a file given on its own (as when it's dropped onto gs2): a 4 MB one is a BIOS,
             // anything else a disc image
             other if !other.starts_with('-') && std::path::Path::new(other).is_file() => {
                 let size = std::fs::metadata(other).map(|m| m.len()).unwrap_or(0);
                 if size == gs2::bus::BIOS_SIZE as u64 { bios_choice = Some(other.to_string()) } else { disc = Some(other.to_string()) }
             }
-            other => fail(&format!("I don't know \"{other}\"\n\n{USAGE}")),
+            other => fail(&format!("I don't know \"{other}\"\n\n{usage}")),
         }
     }
+    // a game plays in a window, unless it's asked for something only the windowless run does
+    // (tests and tools depend on those staying exactly as they are)
+    let headless_only = screenshot.is_some() || wav.is_some() || video.is_some() || steps_given || trace || trace_iop;
+    let window = window_asked || hidden || frames.is_some() || (disc.is_some() && !headless_only);
+    if window && video.is_some() { fail("--video doesn't go with the window (leave out --window, --hidden and --frames)"); }
 
     println!("[gs2] {BANNER}");
     let bios = gs2::bios::load(bios_choice.as_deref()).unwrap_or_else(|e| fail(&e));
@@ -130,8 +160,20 @@ fn main() {
     }
     let started = std::time::Instant::now();
     // run everything but the last 2000 instructions, then watch those closely
-    // to see where the BIOS is spending its time
-    let watch = steps.min(2000);
+    // to see where the BIOS is spending its time (not in the window)
+    let watch = if window { 0 } else { steps.min(2000) };
+    let window_options = window.then(|| window::Options {
+        name: disc.as_deref().map(|d| std::path::Path::new(d).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
+            .unwrap_or_else(|| "PS2 BIOS (no disc)".into()),
+        hidden,
+        frames,
+        steps: steps_given.then_some(steps),
+        screenshot: screenshot.clone(),
+        record_audio: wav.is_some(),
+    });
+    if let Some(w) = &window_options {
+        println!("[gs2] {}: {}\n{}", if w.hidden { "in a hidden window" } else { "playing in a window" }, w.name, window::KEYS_HELP);
+    }
     let mut recorder = video.as_ref().map(|f| Recorder::start(f).unwrap_or_else(|e| fail(&e)));
     let test_panic = TestPanic::from_env();
     // A bug in GS2 (a panic, on this thread or the GS's drawing thread) is caught here, around
@@ -143,7 +185,14 @@ fn main() {
             None => ps2.run(n),
             Some(t) => t.run(ps2, n),
         };
+        let mut window_audio = None;
         let mut outcome = match recorder.as_mut() {
+            None if window_options.is_some() => {
+                let w = window_options.as_ref().unwrap();
+                let ended = window::play(&mut ps2, w, &mut |ps2, n| run(ps2, n)).unwrap_or_else(|e| fail(&format!("can't open the window: {e}")));
+                window_audio = Some(ended.audio);
+                ended.outcome
+            }
             None => run(&mut ps2, steps - watch),
             Some(r) => {
                 // a frame every two fields
@@ -170,7 +219,7 @@ fn main() {
         drop(ps2.bus.gif.gs.raster());
         let secs = started.elapsed().as_secs_f64();
         if let Some(n) = &ps2.boot_note { println!("[gs2] {n}"); }
-        if let Some(f) = &screenshot {
+        if let (Some(f), false) = (&screenshot, window) { // (the window saves its own)
             match ps2.bus.gif.gs.picture() {
                 Some((w, h, px)) => match std::fs::write(f, gs2::png::encode(w, h, &px)) {
                     Ok(()) => println!("[gs2] saved the picture ({w}x{h}) to {f}"),
@@ -179,9 +228,9 @@ fn main() {
                 None => println!("[gs2] no picture to save: the display is off"),
             }
         }
-        (outcome, recent, recent_iop, secs)
+        (outcome, recent, recent_iop, secs, window_audio)
     }));
-    let (outcome, recent, recent_iop, secs) = match ran {
+    let (outcome, recent, recent_iop, secs, window_audio) = match ran {
         Ok(r) => r,
         Err(p) => rescue(&mut ps2, &*p, memcard.as_deref(), video.as_deref().zip(recorder), wav.as_deref()),
     };
@@ -194,7 +243,7 @@ fn main() {
             Err(e) => println!("[gs2] couldn't save the memory card to {}: {e}", f.display()),
         }
     }
-    let audio = ps2.bus.iop_io.spu2.take_audio();
+    let audio = window_audio.unwrap_or_else(|| ps2.bus.iop_io.spu2.take_audio());
     if let (Some(f), Some(r)) = (&video, recorder) {
         match r.finish(f, &audio) {
             Ok(frames) => println!("[gs2] saved {frames} frames ({:.1} seconds) with the sound to {f}", frames as f64 / 29.97),
@@ -211,6 +260,7 @@ fn main() {
 
     println!();
     match &outcome {
+        Outcome::Finished if window => println!("[gs2] ran {} instructions", ps2.ee.steps),
         Outcome::Finished => println!("[gs2] ran all {} instructions", ps2.ee.steps),
         Outcome::Stopped(stop) => println!("[gs2] stopped after {} instructions: {stop}", ps2.ee.steps),
     }
